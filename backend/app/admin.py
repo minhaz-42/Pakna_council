@@ -1,0 +1,27 @@
+from __future__ import annotations
+
+from django.contrib import admin
+
+from .models import ChatMessage, ChatSession, CouncilRun
+
+
+@admin.register(ChatSession)
+class ChatSessionAdmin(admin.ModelAdmin):
+    list_display = ("title", "created_at", "id")
+    search_fields = ("title",)
+    ordering = ("-created_at",)
+
+
+@admin.register(ChatMessage)
+class ChatMessageAdmin(admin.ModelAdmin):
+    list_display = ("created_at", "role", "session", "model_id", "model_tag", "verdict")
+    list_filter = ("role", "verdict")
+    search_fields = ("text", "model_id", "model_tag")
+    ordering = ("-created_at",)
+
+
+@admin.register(CouncilRun)
+class CouncilRunAdmin(admin.ModelAdmin):
+    list_display = ("created_at", "id")
+    search_fields = ("prompt",)
+    ordering = ("-created_at",)

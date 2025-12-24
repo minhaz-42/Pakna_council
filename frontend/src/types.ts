@@ -1,0 +1,39 @@
+export type CouncilMode = "research" | "council" | "custom";
+
+export type ModelStatus = "idle" | "processing" | "completed" | "error";
+
+export type Verdict = "unmarked" | "correct" | "wrong";
+
+export type ChatRole = "user" | "model";
+
+export type ModelMetrics = {
+  startedAtMs?: number;
+  firstTokenAtMs?: number;
+  completedAtMs?: number;
+  tokens: number;
+};
+
+export type CouncilModel = {
+  id: string;
+  name: string;
+  ollamaModel?: string;
+  colorClass: string;
+  status: ModelStatus;
+  metrics: ModelMetrics;
+};
+
+export type ChatMessage = {
+  id: string;
+  sessionId: string;
+  role: ChatRole;
+  modelId?: string;
+  createdAtIso: string;
+  text: string;
+  verdict?: Verdict;
+};
+
+export type ChatSession = {
+  id: string;
+  title: string;
+  createdAtIso: string;
+};

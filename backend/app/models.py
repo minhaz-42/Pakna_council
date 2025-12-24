@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import uuid
+
+from django.db import models
+
+
+class ChatSession(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    title = models.CharField(max_length=200, default="Council session")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self) -> str:  # pragma: no cover
+        return f"{self.title} ({self.id})"
+
+
+class ChatMessage(models.Model):
+    class Role(models.TextChoices):
+        USER = "user", "User"
+        MODEL = "model", "Model"
+
+    class Verdict(models.TextChoices):
+        UNMARKED = "unmarked", "Unmarked"
+        CORRECT = "correct", "Correct"
+        WRONG = "wrong", "Wrong"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    session = models.ForeignKey(ChatSession, on_delete=models.CASCADE, related_name="messages")
+    role = models.CharField(max_length=20, choices=Role.choices)
+
+    # For role="model" messages (optional for system-style messages like final answer)
+    model_id = models.CharField(max_length=100, blank=True, default="")
+    model_tag = models.CharField(max_length=100, blank=True, default="")
+
+    text = models.TextField(blank=True, default="")
+    verdict = models.CharField(max_length=20, choices=Verdict.choices, default=Verdict.UNMARKED)
+
+    # Store timings/tokens, etc.
+    metrics = models.JSONField(default=dict, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class CouncilRun(models.Model):
+    """Persists a full council deliberation result (answers, critiques, final)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    prompt = models.TextField()
+    model_tags = models.JSONField(default=list, blank=True)  # list[str]
+
+    # Raw response payloads (keeps implementation flexible)
+    answers = models.JSONField(default=list, blank=True)
+    critiques = models.JSONField(default=list, blank=True)
+    final = models.JSONField(default=dict, blank=True)
+
+    # Optional link to UI session if/when we wire it
+    session = models.ForeignKey(
+        ChatSession,
+        on_delete=models.SET_NULL,
+        related_name="council_runs",
+        null=True,
+        blank=True,
+    )

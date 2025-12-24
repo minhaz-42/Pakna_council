@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+venv/
+.venv/
+.env
+*.env
+
+# Local databases
+db.sqlite3
+*.sqlite3
+
+# Node & frontend
+node_modules/
+dist/
+build/
+.vite/
+
+# IDE/editor
+.vscode/
+.idea/
