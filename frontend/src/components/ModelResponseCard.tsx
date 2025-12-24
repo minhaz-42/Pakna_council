@@ -99,7 +99,7 @@ export function ModelResponseCard({ model, message, onToggleWrong, onToggleCorre
             message.text
           ) : (
             <span className="text-council-muted">
-              {model.status === "processing" ? "Processing results…" : "No response yet."}
+              {model.status === "processing" ? "Generating…" : "No response yet."}
             </span>
           )}
         </div>

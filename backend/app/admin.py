@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from django.contrib import admin
 
-from .models import ChatMessage, ChatSession, CouncilRun
+from .models import ChatMessage, ChatSession, CouncilRun, StreamRequest
 
 
 @admin.register(ChatSession)
@@ -24,4 +24,11 @@ class ChatMessageAdmin(admin.ModelAdmin):
 class CouncilRunAdmin(admin.ModelAdmin):
     list_display = ("created_at", "id")
     search_fields = ("prompt",)
+    ordering = ("-created_at",)
+
+
+@admin.register(StreamRequest)
+class StreamRequestAdmin(admin.ModelAdmin):
+    list_display = ("created_at", "kind", "id")
+    list_filter = ("kind",)
     ordering = ("-created_at",)

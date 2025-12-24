@@ -63,3 +63,22 @@ class CouncilRun(models.Model):
         null=True,
         blank=True,
     )
+
+
+class StreamRequest(models.Model):
+    """Persists streaming request payloads for SSE endpoints.
+
+    This enables a 2-step flow:
+      1) POST *\/stream\/start\/ -> returns stream id
+      2) GET  *\/stream\/?id=...  -> opens SSE and streams tokens
+    """
+
+    class Kind(models.TextChoices):
+        CHAT = "chat", "Chat"
+        COUNCIL = "council", "Council"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    payload = models.JSONField(default=dict, blank=True)
+

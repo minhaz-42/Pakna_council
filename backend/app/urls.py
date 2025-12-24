@@ -7,7 +7,11 @@ urlpatterns = [
     path("api/health/", views.health_check, name="health"),
     path("api/pillars/", views.pillars, name="pillars"),
     path("api/chat/", views.chat, name="chat"),
+    path("api/chat/stream/start/", views.chat_stream_start, name="chat-stream-start"),
+    path("api/chat/stream/", views.chat_stream, name="chat-stream"),
     path("api/council/", views.council, name="council"),
+    path("api/council/stream/start/", views.council_stream_start, name="council-stream-start"),
+    path("api/council/stream/", views.council_stream, name="council-stream"),
 
     re_path(r"^assets/(?P<path>.*)$", views.frontend_assets, name="frontend-assets"),
     re_path(r"^(?P<path>favicon\.ico|vite\.svg)$", views.frontend_root_file, name="frontend-root-file"),

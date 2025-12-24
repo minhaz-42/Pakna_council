@@ -46,14 +46,14 @@ export function ChatPanel() {
           <div className="text-lg font-semibold">Pakna Council</div>
           <div className="text-sm text-council-muted">
             {models.filter((m) => m.status === "processing").length
-              ? "Processing results…"
+              ? "Generating…"
               : "Ready"}
           </div>
         </div>
 
         <div className="flex items-center gap-3 text-xs text-council-muted">
           <span className="rounded-full border border-council-border px-3 py-1">
-            {models.filter((m) => m.status === "processing").length ? "RUNNING" : "IDLE"}
+            {models.filter((m) => m.status === "processing").length ? "GENERATING" : "IDLE"}
           </span>
         </div>
       </header>

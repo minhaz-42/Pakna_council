@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useCouncilStore } from "../store/councilStore";
 import type { CouncilMode } from "../types";
 
@@ -11,6 +11,8 @@ const modes: Array<{ id: CouncilMode; label: string }> = [
 export function BottomBar() {
   const { mode, setMode, sendUserMessage, regenerateLastPrompt, models, selectedModelId } = useCouncilStore();
   const [text, setText] = useState("");
+  const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const selectedModelName = useMemo(
     () => models.find((m) => m.id === selectedModelId)?.name ?? models[0]?.name ?? "Model",
@@ -81,6 +83,32 @@ export function BottomBar() {
           >
             Regenerate
           </button>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/jpg"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (!file) return;
+              const reader = new FileReader();
+              reader.onload = () => {
+                const result = typeof reader.result === "string" ? reader.result : null;
+                setImageDataUrl(result);
+              };
+              reader.readAsDataURL(file);
+              // allow selecting the same file again
+              e.currentTarget.value = "";
+            }}
+          />
+
+          <button
+            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            Image
+          </button>
           <button
             className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
             onClick={() => {
@@ -103,8 +131,9 @@ export function BottomBar() {
           className="flex items-center gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            sendUserMessage(text);
+            sendUserMessage(text, imageDataUrl ?? undefined);
             setText("");
+            setImageDataUrl(null);
           }}
         >
           <input
@@ -120,6 +149,26 @@ export function BottomBar() {
             Send
           </button>
         </form>
+
+        {imageDataUrl ? (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-council-border bg-black/20 px-3 py-2">
+            <div className="flex items-center gap-3">
+              <img
+                src={imageDataUrl}
+                alt="Selected"
+                className="h-12 w-12 rounded-md border border-council-border object-cover"
+              />
+              <div className="text-xs text-council-muted">Image attached</div>
+            </div>
+            <button
+              className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
+              onClick={() => setImageDataUrl(null)}
+              type="button"
+            >
+              Remove
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -76,7 +76,7 @@ type CouncilState = {
   setRagDirectoryPath: (path: string) => void;
   addIndexedFile: (name: string, sizeBytes: number) => void;
 
-  sendUserMessage: (text: string) => void;
+  sendUserMessage: (text: string, imageDataUrl?: string) => void;
   regenerateLastPrompt: () => void;
   markVerdict: (messageId: string, verdict: Verdict) => void;
 };
@@ -129,9 +129,13 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
       },
     })),
 
-  sendUserMessage: (text) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
+  sendUserMessage: (text, imageDataUrl) => {
+    let trimmed = text.trim();
+    const hasImage = Boolean(imageDataUrl && imageDataUrl.trim().length);
+    if (!trimmed && hasImage) {
+      trimmed = "Describe this image.";
+    }
+    if (!trimmed && !hasImage) return;
 
     const { activeSessionId, mode, selectedModelId } = get();
 
@@ -206,7 +210,34 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
       ],
     }));
 
-    // In council mode, run internal deliberation (answers -> critiques/votes -> final).
+    // Buffered streaming appends to avoid re-rendering on every token.
+    const pendingByMessageId = new Map<string, string>();
+    let rafId: number | null = null;
+
+    const flushPending = () => {
+      rafId = null;
+      if (pendingByMessageId.size === 0) return;
+      const chunksById = new Map(pendingByMessageId);
+      pendingByMessageId.clear();
+      useCouncilStore.setState((s) => ({
+        messages: s.messages.map((m) => {
+          const add = chunksById.get(m.id);
+          if (!add) return m;
+          return { ...m, text: (m.text || "") + add };
+        }),
+      }));
+    };
+
+    const bufferAppend = (messageId: string, chunk: string) => {
+      if (!chunk) return;
+      pendingByMessageId.set(
+        messageId,
+        (pendingByMessageId.get(messageId) || "") + chunk
+      );
+      if (rafId === null) rafId = requestAnimationFrame(flushPending);
+    };
+
+    // In council mode, stream answers in parallel, then stream final.
     if (mode === "council") {
       if (!finalResponseId) return;
 
@@ -218,134 +249,169 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
             .map((m) => (m.ollamaModel ?? "").trim())
             .filter(Boolean);
 
-          const res = await fetch("/api/council/", {
+          const startRes = await fetch("/api/council/stream/start/", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ prompt: trimmed, models: tags, history }),
+            body: JSON.stringify({
+              prompt: trimmed,
+              models: tags,
+              history,
+              image: hasImage ? imageDataUrl : undefined,
+            }),
           });
 
-          const payload = await res.json().catch(() => null);
-          if (!res.ok || !payload) {
-            const details = payload?.details || payload?.error || `HTTP ${res.status}`;
+          const startPayload = await startRes.json().catch(() => null);
+          if (!startRes.ok || !startPayload?.id) {
+            const details = startPayload?.details || startPayload?.error || `HTTP ${startRes.status}`;
             throw new Error(details);
           }
 
-          const answers: Array<any> = Array.isArray(payload.answers) ? payload.answers : [];
-          const final: any = payload.final;
-          const answerByTag = new Map<string, any>();
-          for (const a of answers) {
-            if (a && typeof a.model === "string") answerByTag.set(a.model, a);
+          // Clear the "Processing final answer…" placeholder once final stage begins.
+          const es = new EventSource(`/api/council/stream/?id=${encodeURIComponent(startPayload.id)}`);
+
+          const modelIdByTag = new Map<string, string>();
+          for (const m of targetModels) {
+            const tag = (m.ollamaModel ?? "").trim();
+            if (tag) modelIdByTag.set(tag, m.id);
           }
 
-          // Update each model card from the returned answers.
-          for (const model of targetModels) {
-            const responseId = responseIdByModelId.get(model.id);
-            const startedAtMs = startedAtMsByModelId.get(model.id) ?? performance.now();
-            if (!responseId) continue;
+          let answerEnds = 0;
+          let finalEnded = false;
 
-            const tag = (model.ollamaModel ?? "").trim();
-            const a = tag ? answerByTag.get(tag) : null;
+          es.addEventListener("start", (evt) => {
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              if (data?.model === "council_final" && data?.stage === "final") {
+                useCouncilStore.setState((s) => ({
+                  messages: s.messages.map((m) =>
+                    m.id === finalResponseId ? { ...m, text: "" } : m
+                  ),
+                }));
+              }
+            } catch {
+              // ignore
+            }
+          });
 
-            if (!tag || !a) {
+          es.addEventListener("token", (evt) => {
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              const stage = data?.stage;
+              const token: string = data?.token || "";
+              if (!token) return;
+
+              if (data?.model === "council_final" && stage === "final") {
+                bufferAppend(finalResponseId, token);
+                return;
+              }
+
+              const tag: string = data?.model || "";
+              const modelId = modelIdByTag.get(tag);
+              if (!modelId) return;
+              const responseId = responseIdByModelId.get(modelId);
+              if (!responseId) return;
+              bufferAppend(responseId, token);
+
               useCouncilStore.setState((s) => ({
-                messages: s.messages.map((msg) =>
-                  msg.id === responseId
-                    ? { ...msg, text: "Error: missing model tag or answer." }
-                    : msg
-                ),
                 models: s.models.map((m) =>
-                  m.id === model.id
-                    ? {
-                        ...m,
-                        status: "error",
-                        metrics: { ...m.metrics, completedAtMs: performance.now() },
-                      }
+                  m.id === modelId
+                    ? { ...m, metrics: { ...m.metrics, tokens: (m.metrics.tokens ?? 0) + 1 } }
                     : m
                 ),
               }));
-              continue;
+            } catch {
+              // ignore
             }
+          });
 
-            if (a.ok === false) {
-              const msg = [a.error, a.hint, a.details].filter(Boolean).join("\n");
-              useCouncilStore.setState((s) => ({
-                messages: s.messages.map((m) =>
-                  m.id === responseId
-                    ? {
-                        ...m,
-                        text:
-                          "Error talking to local model.\n" +
-                          "- Ensure Ollama is running: brew services start ollama\n" +
-                          "- Then refresh the page\n\n" +
-                          (msg || "Model failed"),
-                      }
-                    : m
-                ),
-                models: s.models.map((m) =>
-                  m.id === model.id
-                    ? {
-                        ...m,
-                        status: "error",
-                        metrics: { ...m.metrics, completedAtMs: performance.now() },
-                      }
-                    : m
-                ),
-              }));
-              continue;
+          es.addEventListener("end", (evt) => {
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              const stage = data?.stage;
+              const ok: boolean = Boolean(data?.ok);
+
+              if (data?.model === "council_final" && stage === "final") {
+                finalEnded = true;
+                if (!ok) {
+                  useCouncilStore.setState((s) => ({
+                    messages: s.messages.map((m) =>
+                      m.id === finalResponseId && !m.text.trim().length
+                        ? {
+                            ...m,
+                            text:
+                              "Error producing final answer.\n" +
+                              "- Ensure Ollama is running: brew services start ollama\n",
+                          }
+                        : m
+                    ),
+                  }));
+                }
+              } else if (stage === "answer") {
+                answerEnds += 1;
+
+                const tag: string = data?.model || "";
+                const modelId = modelIdByTag.get(tag);
+                if (modelId) {
+                  const responseId = responseIdByModelId.get(modelId);
+                  if (responseId && !ok) {
+                    useCouncilStore.setState((s) => ({
+                      messages: s.messages.map((m) =>
+                        m.id === responseId && !m.text.trim().length
+                          ? {
+                              ...m,
+                              text:
+                                "Error talking to local model.\n" +
+                                "- Ensure Ollama is running: brew services start ollama\n\n" +
+                                (data?.error || "Model failed"),
+                            }
+                          : m
+                      ),
+                    }));
+                  }
+
+                  useCouncilStore.setState((s) => ({
+                    models: s.models.map((m) =>
+                      m.id === modelId
+                        ? {
+                            ...m,
+                            status: ok ? "completed" : "error",
+                            metrics: {
+                              ...m.metrics,
+                              firstTokenAtMs: data?.metrics?.firstTokenAtMs ?? m.metrics.firstTokenAtMs,
+                              completedAtMs: data?.metrics?.completedAtMs ?? performance.now(),
+                            },
+                          }
+                        : m
+                    ),
+                  }));
+                }
+              }
+
+              if (answerEnds >= tags.length && finalEnded) {
+                es.close();
+              }
+            } catch {
+              // ignore
             }
+          });
 
-            const textOut: string = a.text || "";
-            const evalCount = Number(a.metrics?.evalCount ?? NaN);
-            const tokens = Number.isFinite(evalCount)
-              ? Math.max(1, evalCount)
-              : Math.max(1, textOut.trim().split(/\s+/).filter(Boolean).length);
-
-            const totalNs = Number(a.metrics?.totalDurationNs ?? NaN);
-            const promptNs = Number(a.metrics?.promptEvalDurationNs ?? NaN);
-            const completedAtMs = Number.isFinite(totalNs)
-              ? startedAtMs + totalNs / 1_000_000
-              : performance.now();
-            const firstTokenAtMs = Number.isFinite(promptNs)
-              ? startedAtMs + promptNs / 1_000_000
-              : undefined;
-
+          es.onerror = () => {
+            // Browser will retry by default; we don't want duplicate runs.
+            es.close();
             useCouncilStore.setState((s) => ({
-              messages: s.messages.map((msg) =>
-                msg.id === responseId ? { ...msg, text: textOut } : msg
-              ),
-              models: s.models.map((m) =>
-                m.id === model.id
+              messages: s.messages.map((m) =>
+                m.id === finalResponseId
                   ? {
                       ...m,
-                      status: "completed",
-                      metrics: {
-                        ...m.metrics,
-                        tokens,
-                        firstTokenAtMs: firstTokenAtMs ?? m.metrics.firstTokenAtMs,
-                        completedAtMs,
-                      },
+                      text:
+                        "Streaming connection failed.\n" +
+                        "- Refresh the page and try again\n" +
+                        "- Ensure the backend is running on :8000\n",
                     }
                   : m
               ),
             }));
-          }
-
-          // Update the final answer message.
-          const finalText =
-            final?.ok === true
-              ? (final.text as string)
-              : "Council could not produce a final answer.";
-
-          useCouncilStore.setState((s) => ({
-            messages: s.messages.map((msg) =>
-              msg.id === finalResponseId
-                ? {
-                    ...msg,
-                    text: finalText || "",
-                  }
-                : msg
-            ),
-          }));
+          };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           useCouncilStore.setState((s) => ({
@@ -367,7 +433,7 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
       return;
     }
 
-    // Call Django API (which calls local Ollama) per model in parallel.
+    // Non-council mode: stream a single model (or selected model) via SSE.
     (async () => {
       await Promise.all(
         targetModels.map(async (model) => {
@@ -409,61 +475,99 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
               model.id,
               tag
             );
-            const res = await fetch("/api/chat/", {
+
+            const startRes = await fetch("/api/chat/stream/start/", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ prompt: trimmed, models: [tag], history }),
+              body: JSON.stringify({
+                prompt: trimmed,
+                model: tag,
+                history,
+                image: hasImage ? imageDataUrl : undefined,
+              }),
             });
-
-            const payload = await res.json().catch(() => null);
-            const result = payload?.results?.[0];
-
-            if (!res.ok || !result) {
-              const details = payload?.details || payload?.error || `HTTP ${res.status}`;
+            const startPayload = await startRes.json().catch(() => null);
+            if (!startRes.ok || !startPayload?.id) {
+              const details = startPayload?.details || startPayload?.error || `HTTP ${startRes.status}`;
               throw new Error(details);
             }
 
-            if (result.ok === false) {
-              const msg = [result.error, result.hint, result.details]
-                .filter(Boolean)
-                .join("\n");
-              throw new Error(msg || "Model failed");
-            }
-
-            const textOut: string = result.text || "";
-            const evalCount = Number(result.metrics?.evalCount ?? NaN);
-            const tokens = Number.isFinite(evalCount)
-              ? Math.max(1, evalCount)
-              : Math.max(1, textOut.trim().split(/\s+/).filter(Boolean).length);
-
-            const totalNs = Number(result.metrics?.totalDurationNs ?? NaN);
-            const promptNs = Number(result.metrics?.promptEvalDurationNs ?? NaN);
-            const completedAtMs = Number.isFinite(totalNs)
-              ? startedAtMs + totalNs / 1_000_000
-              : performance.now();
-            const firstTokenAtMs = Number.isFinite(promptNs)
-              ? startedAtMs + promptNs / 1_000_000
-              : undefined;
-
+            // Clear placeholder and stream.
             useCouncilStore.setState((s) => ({
-              messages: s.messages.map((msg) =>
-                msg.id === responseId ? { ...msg, text: textOut } : msg
-              ),
-              models: s.models.map((m) =>
-                m.id === model.id
-                  ? {
-                      ...m,
-                      status: "completed",
-                      metrics: {
-                        ...m.metrics,
-                        tokens,
-                        firstTokenAtMs: firstTokenAtMs ?? m.metrics.firstTokenAtMs,
-                        completedAtMs,
-                      },
-                    }
-                  : m
-              ),
+              messages: s.messages.map((m) => (m.id === responseId ? { ...m, text: "" } : m)),
             }));
+
+            await new Promise<void>((resolve, reject) => {
+              const es = new EventSource(`/api/chat/stream/?id=${encodeURIComponent(startPayload.id)}`);
+
+              es.addEventListener("token", (evt) => {
+                try {
+                  const data = JSON.parse((evt as MessageEvent).data);
+                  const token: string = data?.token || "";
+                  if (!token) return;
+                  bufferAppend(responseId, token);
+                  useCouncilStore.setState((s) => ({
+                    models: s.models.map((m) =>
+                      m.id === model.id
+                        ? { ...m, metrics: { ...m.metrics, tokens: (m.metrics.tokens ?? 0) + 1 } }
+                        : m
+                    ),
+                  }));
+                } catch {
+                  // ignore
+                }
+              });
+
+              es.addEventListener("end", (evt) => {
+                try {
+                  const data = JSON.parse((evt as MessageEvent).data);
+                  const ok: boolean = Boolean(data?.ok);
+                  if (!ok) {
+                    useCouncilStore.setState((s) => ({
+                      messages: s.messages.map((m) =>
+                        m.id === responseId && !m.text.trim().length
+                          ? {
+                              ...m,
+                              text:
+                                "Error talking to local model.\n" +
+                                "- Ensure Ollama is running: brew services start ollama\n\n" +
+                                (data?.error || "Model failed") +
+                                (data?.details ? `\n\n${data.details}` : ""),
+                            }
+                          : m
+                      ),
+                    }));
+                  }
+
+                  useCouncilStore.setState((s) => ({
+                    models: s.models.map((m) =>
+                      m.id === model.id
+                        ? {
+                            ...m,
+                            status: ok ? "completed" : "error",
+                            metrics: {
+                              ...m.metrics,
+                              firstTokenAtMs: data?.metrics?.firstTokenAtMs ?? m.metrics.firstTokenAtMs,
+                              completedAtMs: data?.metrics?.completedAtMs ?? performance.now(),
+                            },
+                          }
+                        : m
+                    ),
+                  }));
+
+                  es.close();
+                  resolve();
+                } catch (e) {
+                  es.close();
+                  reject(e);
+                }
+              });
+
+              es.onerror = () => {
+                es.close();
+                reject(new Error("Streaming connection failed"));
+              };
+            });
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             useCouncilStore.setState((s) => ({

@@ -4,18 +4,25 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from queue import Queue
+from threading import Thread
 
-from django.http import FileResponse, Http404, JsonResponse
+from django.http import FileResponse, Http404, JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.static import serve as static_serve
 
-from .models import CouncilRun
+from .models import CouncilRun, StreamRequest
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
 
-def _ollama_generate(model: str, prompt: str, options: dict | None = None) -> dict:
+def _ollama_generate(
+    model: str,
+    prompt: str,
+    options: dict | None = None,
+    images_b64: list[str] | None = None,
+) -> dict:
     url = f"{OLLAMA_BASE_URL}/api/generate"
     payload = {
         "model": model,
@@ -24,6 +31,8 @@ def _ollama_generate(model: str, prompt: str, options: dict | None = None) -> di
     }
     if options:
         payload["options"] = options
+    if images_b64:
+        payload["images"] = images_b64
 
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -38,10 +47,107 @@ def _ollama_generate(model: str, prompt: str, options: dict | None = None) -> di
         return json.loads(raw)
 
 
-def _ollama_generate_safe(model: str, prompt: str, options: dict | None = None) -> dict:
+def _ollama_stream(
+    model: str,
+    prompt: str,
+    options: dict | None = None,
+    images_b64: list[str] | None = None,
+):
+    """Stream JSON-lines responses from Ollama /api/generate with stream=true."""
+
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    payload: dict = {
+        "model": model,
+        "prompt": prompt,
+        "stream": True,
+    }
+    if options:
+        payload["options"] = options
+    if images_b64:
+        payload["images"] = images_b64
+
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                yield obj
+
+
+def _parse_image_data_url(data_url: object) -> str | None:
+    """Return base64 content from data:image/*;base64,..."""
+    if not isinstance(data_url, str):
+        return None
+    s = data_url.strip()
+    if not s.startswith("data:image/"):
+        return None
+    marker = ";base64,"
+    idx = s.find(marker)
+    if idx == -1:
+        return None
+    b64 = s[idx + len(marker) :].strip()
+    return b64 or None
+
+
+def _is_vision_model(model_tag: str) -> bool:
+    tag = (model_tag or "").lower()
+    return any(k in tag for k in ["llava", "qwen2-vl", "minicpm", "phi", "vision"])
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _extract_text_and_image_from_body(body: dict) -> tuple[str, str | None]:
+    """Accept either {prompt, image} or OpenAI-style {content:[{type,text},{type:image_url}]}"""
+
+    prompt = (body.get("prompt") or "").strip()
+    image_data_url = body.get("image")
+
+    content = body.get("content")
+    if isinstance(content, list) and content:
+        text_parts: list[str] = []
+        found_image: str | None = None
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "text" and isinstance(item.get("text"), str):
+                text_parts.append(item.get("text") or "")
+            if item.get("type") == "image_url":
+                image_url = item.get("image_url")
+                if isinstance(image_url, dict) and isinstance(image_url.get("url"), str):
+                    found_image = image_url.get("url")
+        merged = "\n".join([t.strip() for t in text_parts if t.strip()]).strip()
+        if merged:
+            prompt = merged
+        if found_image:
+            image_data_url = found_image
+
+    return prompt, image_data_url if isinstance(image_data_url, str) else None
+
+
+def _ollama_generate_safe(
+    model: str,
+    prompt: str,
+    options: dict | None = None,
+    images_b64: list[str] | None = None,
+) -> dict:
     start = time.perf_counter()
     try:
-        out = _ollama_generate(model=model, prompt=prompt, options=options)
+        out = _ollama_generate(model=model, prompt=prompt, options=options, images_b64=images_b64)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return {
             "model": model,
@@ -244,7 +350,7 @@ def chat(request):
     except json.JSONDecodeError:
         return JsonResponse({"error": "Invalid JSON"}, status=400)
 
-    prompt = (body.get("prompt") or "").strip()
+    prompt, image_data_url = _extract_text_and_image_from_body(body)
     history = body.get("history")
     models = body.get("models")
     if isinstance(models, str):
@@ -256,19 +362,41 @@ def chat(request):
 
     models = [m.strip() for m in models if isinstance(m, str) and m.strip()]
 
-    if not prompt:
-        return JsonResponse({"error": "prompt is required"}, status=400)
+    if not prompt and not image_data_url:
+        return JsonResponse({"error": "prompt is required (or include an image)"}, status=400)
     if not models:
         return JsonResponse({"error": "models is required"}, status=400)
 
     prompt_with_context = _build_contextual_prompt(prompt, history)
 
+    images_b64: list[str] = []
+    if image_data_url:
+        b64 = _parse_image_data_url(image_data_url)
+        if b64:
+            images_b64 = [b64]
+
     # Run models in parallel (bounded) so one slow model doesn't block all others.
     max_workers = min(4, max(1, len(models)))
     results_by_model: dict[str, dict] = {}
 
+    vision_guard: set[str] = set()
+    if images_b64:
+        for m in models:
+            if not _is_vision_model(m):
+                vision_guard.add(m)
+
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_ollama_generate_safe, m, prompt_with_context): m for m in models}
+        futures = {
+            pool.submit(
+                _ollama_generate_safe,
+                m,
+                prompt_with_context,
+                None,
+                images_b64 if images_b64 and m not in vision_guard else None,
+            ): m
+            for m in models
+            if m not in vision_guard
+        }
         for fut in as_completed(futures):
             model = futures[fut]
             try:
@@ -281,8 +409,466 @@ def chat(request):
                     "details": str(exc),
                 }
 
+    for m in vision_guard:
+        results_by_model[m] = {
+            "model": m,
+            "ok": False,
+            "error": "Model is not vision-capable",
+        }
+
     results = [results_by_model[m] for m in models]
     return JsonResponse({"prompt": prompt, "results": results})
+
+
+@csrf_exempt
+def chat_stream_start(request):
+    """POST /api/chat/stream/start/ -> returns a stream id for SSE."""
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    prompt, image_data_url = _extract_text_and_image_from_body(body)
+    history = body.get("history")
+    model = body.get("model")
+    models = body.get("models")
+    if not model and isinstance(models, list) and models:
+        model = models[0]
+    model = (model or "").strip() if isinstance(model, str) else ""
+
+    if not prompt and not image_data_url:
+        return JsonResponse({"error": "prompt is required (or include an image)"}, status=400)
+    if not model:
+        return JsonResponse({"error": "model is required"}, status=400)
+
+    if image_data_url and not _is_vision_model(model):
+        return JsonResponse({"error": "Model is not vision-capable"}, status=400)
+
+    stream = StreamRequest.objects.create(
+        kind=StreamRequest.Kind.CHAT,
+        payload={
+            "prompt": prompt,
+            "history": history,
+            "model": model,
+            "image": image_data_url,
+        },
+    )
+    return JsonResponse({"id": str(stream.id)})
+
+
+def chat_stream(request):
+    """GET /api/chat/stream/?id=... -> SSE token stream for a single model."""
+    stream_id = request.GET.get("id")
+    if not stream_id:
+        return JsonResponse({"error": "id is required"}, status=400)
+
+    try:
+        sr = StreamRequest.objects.get(id=stream_id, kind=StreamRequest.Kind.CHAT)
+    except Exception:
+        return JsonResponse({"error": "stream not found"}, status=404)
+
+    payload = sr.payload if isinstance(sr.payload, dict) else {}
+    model = (payload.get("model") or "").strip()
+    prompt = (payload.get("prompt") or "").strip()
+    history = payload.get("history")
+    image_data_url = payload.get("image")
+
+    prompt_with_context = _build_contextual_prompt(prompt, history)
+    images_b64 = []
+    if image_data_url:
+        b64 = _parse_image_data_url(image_data_url)
+        if b64:
+            images_b64 = [b64]
+
+    def gen():
+        started_at_ms = time.perf_counter() * 1000.0
+        yield _sse("start", {"model": model})
+
+        full_text = ""
+        first_token_at_ms: float | None = None
+        last_done_obj: dict | None = None
+        try:
+            if images_b64 and not _is_vision_model(model):
+                yield _sse(
+                    "end",
+                    {
+                        "model": model,
+                        "ok": False,
+                        "error": "Model is not vision-capable",
+                    },
+                )
+                return
+
+            for obj in _ollama_stream(model=model, prompt=prompt_with_context, options=None, images_b64=images_b64):
+                if obj.get("done") is True:
+                    last_done_obj = obj
+                    break
+                chunk = obj.get("response") or ""
+                if not isinstance(chunk, str) or not chunk:
+                    continue
+                if first_token_at_ms is None:
+                    first_token_at_ms = time.perf_counter() * 1000.0
+                full_text += chunk
+                yield _sse("token", {"model": model, "token": chunk})
+
+            metrics = {
+                "startedAtMs": started_at_ms,
+                "firstTokenAtMs": first_token_at_ms,
+                "completedAtMs": time.perf_counter() * 1000.0,
+                "evalCount": (last_done_obj or {}).get("eval_count"),
+                "totalDurationNs": (last_done_obj or {}).get("total_duration"),
+                "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
+            }
+            yield _sse("end", {"model": model, "ok": True, "metrics": metrics})
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                body = ""
+            yield _sse(
+                "end",
+                {
+                    "model": model,
+                    "ok": False,
+                    "error": f"Ollama HTTP {exc.code}",
+                    "details": body.strip()[:2000],
+                },
+            )
+        except Exception as exc:
+            yield _sse("end", {"model": model, "ok": False, "error": str(exc)})
+
+    resp = StreamingHttpResponse(gen(), content_type="text/event-stream")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-Accel-Buffering"] = "no"
+    return resp
+
+
+@csrf_exempt
+def council_stream_start(request):
+    """POST /api/council/stream/start/ -> returns a stream id for SSE."""
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    prompt, image_data_url = _extract_text_and_image_from_body(body)
+    history = body.get("history")
+    models = body.get("models")
+    if isinstance(models, str):
+        models = [models]
+    if models is None:
+        models = []
+    if not isinstance(models, list):
+        return JsonResponse({"error": "models must be a list (or string)"}, status=400)
+    models = [m.strip() for m in models if isinstance(m, str) and m.strip()]
+
+    if not prompt and not image_data_url:
+        return JsonResponse({"error": "prompt is required (or include an image)"}, status=400)
+    if not models:
+        return JsonResponse({"error": "models is required"}, status=400)
+
+    if image_data_url:
+        vision_models = [m for m in models if _is_vision_model(m)]
+        if not vision_models:
+            return JsonResponse({"error": "No vision-capable models selected"}, status=400)
+        models = vision_models
+
+    council_run = CouncilRun.objects.create(
+        prompt=prompt,
+        model_tags=models,
+        answers=[],
+        critiques=[],
+        final={},
+    )
+
+    stream = StreamRequest.objects.create(
+        kind=StreamRequest.Kind.COUNCIL,
+        payload={
+            "prompt": prompt,
+            "history": history,
+            "models": models,
+            "image": image_data_url,
+            "councilRunId": str(council_run.id),
+        },
+    )
+
+    return JsonResponse({"id": str(stream.id), "councilRunId": str(council_run.id)})
+
+
+def council_stream(request):
+    """GET /api/council/stream/?id=... -> SSE token stream across council models."""
+    stream_id = request.GET.get("id")
+    if not stream_id:
+        return JsonResponse({"error": "id is required"}, status=400)
+
+    try:
+        sr = StreamRequest.objects.get(id=stream_id, kind=StreamRequest.Kind.COUNCIL)
+    except Exception:
+        return JsonResponse({"error": "stream not found"}, status=404)
+
+    payload = sr.payload if isinstance(sr.payload, dict) else {}
+    prompt = (payload.get("prompt") or "").strip()
+    history = payload.get("history")
+    models = payload.get("models")
+    image_data_url = payload.get("image")
+    council_run_id = payload.get("councilRunId")
+
+    if not isinstance(models, list) or not models:
+        return JsonResponse({"error": "invalid stream payload"}, status=400)
+
+    prompt_with_context = _build_contextual_prompt(prompt, history)
+    images_b64: list[str] = []
+    if image_data_url:
+        b64 = _parse_image_data_url(image_data_url)
+        if b64:
+            images_b64 = [b64]
+
+    q: Queue[tuple[str, dict]] = Queue()
+    answers_by_model: dict[str, dict] = {}
+
+    def producer(model: str) -> None:
+        started_at_ms = time.perf_counter() * 1000.0
+        q.put(("start", {"model": model, "stage": "answer"}))
+        full_text = ""
+        first_token_at_ms: float | None = None
+        last_done_obj: dict | None = None
+
+        try:
+            if images_b64 and not _is_vision_model(model):
+                answers_by_model[model] = {
+                    "model": model,
+                    "ok": False,
+                    "error": "Model is not vision-capable",
+                    "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+                }
+                q.put(("end", {"model": model, "stage": "answer", "ok": False, "error": "Model is not vision-capable"}))
+                return
+
+            for obj in _ollama_stream(
+                model=model,
+                prompt=prompt_with_context,
+                options={"num_predict": 256},
+                images_b64=images_b64 if images_b64 else None,
+            ):
+                if obj.get("done") is True:
+                    last_done_obj = obj
+                    break
+                chunk = obj.get("response") or ""
+                if not isinstance(chunk, str) or not chunk:
+                    continue
+                if first_token_at_ms is None:
+                    first_token_at_ms = time.perf_counter() * 1000.0
+                full_text += chunk
+                q.put(("token", {"model": model, "stage": "answer", "token": chunk}))
+
+            completed_at_ms = time.perf_counter() * 1000.0
+            answers_by_model[model] = {
+                "model": model,
+                "ok": True,
+                "text": full_text,
+                "metrics": {
+                    "startedAtMs": started_at_ms,
+                    "firstTokenAtMs": first_token_at_ms,
+                    "completedAtMs": completed_at_ms,
+                    "evalCount": (last_done_obj or {}).get("eval_count"),
+                    "totalDurationNs": (last_done_obj or {}).get("total_duration"),
+                    "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
+                },
+            }
+            q.put(("end", {"model": model, "stage": "answer", "ok": True, "metrics": answers_by_model[model]["metrics"]}))
+        except urllib.error.HTTPError as exc:
+            try:
+                body_txt = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                body_txt = ""
+            answers_by_model[model] = {
+                "model": model,
+                "ok": False,
+                "error": f"Ollama HTTP {exc.code}",
+                "details": body_txt.strip()[:2000],
+                "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+            }
+            q.put(("end", {"model": model, "stage": "answer", "ok": False, "error": f"Ollama HTTP {exc.code}"}))
+        except Exception as exc:
+            answers_by_model[model] = {
+                "model": model,
+                "ok": False,
+                "error": "Stream failed",
+                "details": str(exc),
+                "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+            }
+            q.put(("end", {"model": model, "stage": "answer", "ok": False, "error": "Stream failed"}))
+
+    def gen():
+        threads = [Thread(target=producer, args=(m,), daemon=True) for m in models]
+        for t in threads:
+            t.start()
+
+        ended = 0
+        while ended < len(models):
+            event, data = q.get()
+            yield _sse(event, data)
+            if event == "end" and data.get("stage") == "answer":
+                ended += 1
+
+        for t in threads:
+            t.join(timeout=0.2)
+
+        # Deliberation stages (non-stream critiques, stream final)
+        answers = [answers_by_model.get(m, {"model": m, "ok": False, "error": "missing"}) for m in models]
+        ok_answers = [a for a in answers if a.get("ok") is True]
+
+        critiques: list[dict] = []
+        final: dict = {}
+
+        if len(ok_answers) < 1:
+            final = {"ok": False, "error": "No model responses available"}
+            yield _sse("start", {"model": "council_final", "stage": "final"})
+            yield _sse("token", {"model": "council_final", "stage": "final", "token": "No model responses available."})
+            yield _sse("end", {"model": "council_final", "stage": "final", "ok": False})
+        elif len(ok_answers) < 2:
+            best = ok_answers[0]
+            final = {
+                "ok": True,
+                "model": best.get("model"),
+                "text": best.get("text") or "",
+                "reason": "Only one model response available",
+            }
+            yield _sse("start", {"model": "council_final", "stage": "final"})
+            yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
+            yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+        else:
+            # Critiques
+            critiques_by_reviewer: dict[str, dict] = {}
+
+            def _critique_task(reviewer: str) -> dict:
+                critique_prompt = _build_critique_prompt(reviewer, prompt, ok_answers, history)
+                out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": 256})
+                if out.get("ok") is not True:
+                    return {
+                        "reviewer": reviewer,
+                        "ok": False,
+                        "error": out.get("error"),
+                        "details": out.get("details"),
+                        "metrics": out.get("metrics"),
+                    }
+
+                parsed = _extract_json_object(out.get("text") or "")
+                if not parsed:
+                    return {
+                        "reviewer": reviewer,
+                        "ok": False,
+                        "error": "Failed to parse critique JSON",
+                        "details": _truncate(out.get("text") or "", 2000),
+                        "metrics": out.get("metrics"),
+                    }
+
+                best_model = parsed.get("best_model")
+                if not isinstance(best_model, str) or best_model.strip() not in {a.get("model") for a in ok_answers}:
+                    return {
+                        "reviewer": reviewer,
+                        "ok": False,
+                        "error": "Invalid best_model in critique",
+                        "details": json.dumps(parsed)[:2000],
+                        "metrics": out.get("metrics"),
+                    }
+
+                return {
+                    "reviewer": reviewer,
+                    "ok": True,
+                    "best_model": best_model.strip(),
+                    "scores": parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {},
+                    "notes": parsed.get("notes") if isinstance(parsed.get("notes"), dict) else {},
+                    "improvements": parsed.get("improvements") if isinstance(parsed.get("improvements"), str) else "",
+                    "metrics": out.get("metrics"),
+                }
+
+            with ThreadPoolExecutor(max_workers=min(4, len(ok_answers))) as pool:
+                futures = {pool.submit(_critique_task, a.get("model")): a.get("model") for a in ok_answers}
+                for fut in as_completed(futures):
+                    reviewer = futures[fut]
+                    try:
+                        critiques_by_reviewer[reviewer] = fut.result()
+                    except Exception as exc:
+                        critiques_by_reviewer[reviewer] = {
+                            "reviewer": reviewer,
+                            "ok": False,
+                            "error": "Internal error",
+                            "details": str(exc),
+                        }
+
+            critiques = [critiques_by_reviewer[a.get("model")] for a in ok_answers]
+            ok_critiques = [c for c in critiques if c.get("ok") is True]
+            votes: dict[str, int] = {a.get("model"): 0 for a in ok_answers}
+            for c in ok_critiques:
+                bm = c.get("best_model")
+                if isinstance(bm, str) and bm in votes:
+                    votes[bm] += 1
+            best_model = max(votes.items(), key=lambda kv: kv[1])[0]
+
+            # Stream final synthesis
+            final_prompt = _build_final_prompt(prompt, best_model, ok_answers, ok_critiques, history)
+            yield _sse("start", {"model": "council_final", "stage": "final", "bestModel": best_model})
+
+            full_final = ""
+            last_done_obj: dict | None = None
+            try:
+                for obj in _ollama_stream(best_model, final_prompt, options={"num_predict": 384}):
+                    if obj.get("done") is True:
+                        last_done_obj = obj
+                        break
+                    chunk = obj.get("response") or ""
+                    if not isinstance(chunk, str) or not chunk:
+                        continue
+                    full_final += chunk
+                    yield _sse("token", {"model": "council_final", "stage": "final", "token": chunk})
+
+                final = {
+                    "ok": True,
+                    "model": best_model,
+                    "text": full_final,
+                    "votes": votes,
+                    "metrics": {
+                        "evalCount": (last_done_obj or {}).get("eval_count"),
+                        "totalDurationNs": (last_done_obj or {}).get("total_duration"),
+                        "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
+                    },
+                }
+                yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+            except Exception:
+                # Fallback to best initial answer
+                best_answer = next((a for a in ok_answers if a.get("model") == best_model), ok_answers[0])
+                final = {
+                    "ok": True,
+                    "model": best_model,
+                    "text": best_answer.get("text") or "",
+                    "votes": votes,
+                    "reason": "Final synthesis failed; returning selected best initial answer",
+                }
+                yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
+                yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+
+        # Persist best-effort
+        if isinstance(council_run_id, str) and council_run_id:
+            try:
+                CouncilRun.objects.filter(id=council_run_id).update(
+                    answers=answers,
+                    critiques=critiques,
+                    final=final,
+                )
+            except Exception:
+                pass
+
+    resp = StreamingHttpResponse(gen(), content_type="text/event-stream")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-Accel-Buffering"] = "no"
+    return resp
 
 
 @csrf_exempt
@@ -305,7 +891,7 @@ def council(request):
     except json.JSONDecodeError:
         return JsonResponse({"error": "Invalid JSON"}, status=400)
 
-    prompt = (body.get("prompt") or "").strip()
+    prompt, image_data_url = _extract_text_and_image_from_body(body)
     history = body.get("history")
     models = body.get("models")
     if isinstance(models, str):
@@ -317,20 +903,39 @@ def council(request):
 
     models = [m.strip() for m in models if isinstance(m, str) and m.strip()]
 
-    if not prompt:
-        return JsonResponse({"error": "prompt is required"}, status=400)
+    if not prompt and not image_data_url:
+        return JsonResponse({"error": "prompt is required (or include an image)"}, status=400)
     if not models:
         return JsonResponse({"error": "models is required"}, status=400)
 
     prompt_with_context = _build_contextual_prompt(prompt, history)
 
+    images_b64: list[str] = []
+    if image_data_url:
+        b64 = _parse_image_data_url(image_data_url)
+        if b64:
+            images_b64 = [b64]
+
     # 1) Initial answers
     max_workers = min(4, max(1, len(models)))
     answers_by_model: dict[str, dict] = {}
+    vision_guard: set[str] = set()
+    if images_b64:
+        for m in models:
+            if not _is_vision_model(m):
+                vision_guard.add(m)
+
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {
-            pool.submit(_ollama_generate_safe, m, prompt_with_context, {"num_predict": 256}): m
+            pool.submit(
+                _ollama_generate_safe,
+                m,
+                prompt_with_context,
+                {"num_predict": 256},
+                images_b64 if images_b64 and m not in vision_guard else None,
+            ): m
             for m in models
+            if m not in vision_guard
         }
         for fut in as_completed(futures):
             model = futures[fut]
@@ -343,6 +948,13 @@ def council(request):
                     "error": "Internal error",
                     "details": str(exc),
                 }
+
+    for m in vision_guard:
+        answers_by_model[m] = {
+            "model": m,
+            "ok": False,
+            "error": "Model is not vision-capable",
+        }
 
     answers = [answers_by_model[m] for m in models]
     ok_answers = [a for a in answers if a.get("ok") is True]
