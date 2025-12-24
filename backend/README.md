@@ -1,6 +1,10 @@
 # Pakna Council Backend
 
-The backend is now powered by Django so the governance API can grow with reusable views, middleware, and ORM-powered workflows.
+The backend is powered by Django.
+
+- Serves the built React SPA at `/` (from `frontend/dist`)
+- Exposes JSON + SSE APIs under `/api/*`
+- Calls local models through Ollama (HTTP)
 
 - **Django foundation:** the project exposes JSON-first routes via plain Django views so you can layer in serializers, permissions, or viewsets later.
 - **App organization:** the `app` Django app is the home for the health check and pillar metadata right now, but is ready for proposals, cycles, or decision logs.
@@ -10,9 +14,26 @@ The backend is now powered by Django so the governance API can grow with reusabl
 
 1. Create a Python 3.11+ virtual environment (for example `python -m venv .venv`).
 2. Activate it and install dependencies: `pip install -r requirements.txt`.
-3. Run `python manage.py migrate` if you plan to add models, then `python manage.py runserver` to start the dev server.
+3. Run migrations and start the server.
 
-The server exposes the JSON health check at `/` and the pillar list at `/pillars/`.
+```bash
+python manage.py migrate
+python manage.py runserver
+```
+
+## Routes
+
+- `GET /` → SPA (requires frontend build)
+- `GET /api/health/`
+- `GET /api/pillars/`
+- `POST /api/chat/` (non-streaming)
+- `POST /api/chat/stream/start/` + `GET /api/chat/stream/?id=...` (SSE streaming)
+- `POST /api/council/` (non-streaming deliberation)
+- `POST /api/council/stream/start/` + `GET /api/council/stream/?id=...` (SSE streaming)
+
+## Ollama
+
+The backend expects Ollama at `http://127.0.0.1:11434`.
 
 ## Evolution ideas
 
