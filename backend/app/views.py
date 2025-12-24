@@ -104,7 +104,17 @@ def _parse_image_data_url(data_url: object) -> str | None:
 
 def _is_vision_model(model_tag: str) -> bool:
     tag = (model_tag or "").lower()
-    return any(k in tag for k in ["llava", "qwen2-vl", "minicpm", "phi", "vision"])
+    # Heuristic: treat these families as vision-capable when running on Ollama.
+    # Avoid matching generic "phi" unless it's explicitly a vision tag.
+    if "llava" in tag:
+        return True
+    if "qwen2-vl" in tag or "qwen-vl" in tag:
+        return True
+    if "minicpm" in tag and "v" in tag:
+        return True
+    if "vision" in tag:
+        return True
+    return False
 
 
 def _sse(event: str, data: dict) -> str:
@@ -573,11 +583,12 @@ def council_stream_start(request):
     if not models:
         return JsonResponse({"error": "models is required"}, status=400)
 
+    warning: str | None = None
     if image_data_url:
         vision_models = [m for m in models if _is_vision_model(m)]
         if not vision_models:
-            return JsonResponse({"error": "No vision-capable models selected"}, status=400)
-        models = vision_models
+            # Don't hard-fail: still run a text-only council and ignore the image.
+            warning = "No vision-capable models selected; the image will be ignored. Add a vision model (e.g. LLaVA/Qwen2-VL/MiniCPM-V) to use image understanding."
 
     council_run = CouncilRun.objects.create(
         prompt=prompt,
@@ -598,7 +609,10 @@ def council_stream_start(request):
         },
     )
 
-    return JsonResponse({"id": str(stream.id), "councilRunId": str(council_run.id)})
+    out = {"id": str(stream.id), "councilRunId": str(council_run.id)}
+    if warning:
+        out["warning"] = warning
+    return JsonResponse(out)
 
 
 def council_stream(request):
@@ -640,21 +654,15 @@ def council_stream(request):
         last_done_obj: dict | None = None
 
         try:
-            if images_b64 and not _is_vision_model(model):
-                answers_by_model[model] = {
-                    "model": model,
-                    "ok": False,
-                    "error": "Model is not vision-capable",
-                    "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
-                }
-                q.put(("end", {"model": model, "stage": "answer", "ok": False, "error": "Model is not vision-capable"}))
-                return
+            # If the request includes an image, only vision models receive it.
+            # Non-vision models still participate via text-only generation.
+            images_for_model = images_b64 if (images_b64 and _is_vision_model(model)) else None
 
             for obj in _ollama_stream(
                 model=model,
                 prompt=prompt_with_context,
                 options={"num_predict": 256},
-                images_b64=images_b64 if images_b64 else None,
+                images_b64=images_for_model,
             ):
                 if obj.get("done") is True:
                     last_done_obj = obj
@@ -810,7 +818,17 @@ def council_stream(request):
                 bm = c.get("best_model")
                 if isinstance(bm, str) and bm in votes:
                     votes[bm] += 1
-            best_model = max(votes.items(), key=lambda kv: kv[1])[0]
+
+            # Prefer a vision-capable winner when an image is present and at least one vision model answered.
+            if images_b64:
+                vision_ok = [a for a in ok_answers if _is_vision_model(a.get("model") or "")]
+                if vision_ok:
+                    vision_votes = {m.get("model"): votes.get(m.get("model"), 0) for m in vision_ok}
+                    best_model = max(vision_votes.items(), key=lambda kv: kv[1])[0]
+                else:
+                    best_model = max(votes.items(), key=lambda kv: kv[1])[0]
+            else:
+                best_model = max(votes.items(), key=lambda kv: kv[1])[0]
 
             # Stream final synthesis
             final_prompt = _build_final_prompt(prompt, best_model, ok_answers, ok_critiques, history)
