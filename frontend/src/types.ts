@@ -30,6 +30,8 @@ export type ChatMessage = {
   createdAtIso: string;
   text: string;
   verdict?: Verdict;
+  contentType?: "text" | "image";
+  imageDataUrl?: string;
 };
 
 export type ChatSession = {

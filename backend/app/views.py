@@ -6,7 +6,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from queue import Queue
+from queue import Empty, Queue
 from threading import Thread
 
 from django.conf import settings
@@ -18,6 +18,239 @@ from .models import CouncilRun, RagIndex, StreamRequest
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+
+# Image generation runs via a local SD backend (Automatic1111 by default).
+# This keeps the project fully offline while Ollama remains used for text + vision.
+IMAGE_GEN_BACKEND = os.getenv("PAKNA_IMAGE_GEN_BACKEND", "a1111").strip().lower()  # a1111|disabled
+A1111_BASE_URL = os.getenv("PAKNA_A1111_BASE_URL", "http://127.0.0.1:7860").strip()
+
+# Optional mapping from UI model tags to A1111 checkpoint names.
+# Example: export PAKNA_IMAGE_MODEL_MAP='{"stable-diffusion:xl":"sd_xl_base_1.0.safetensors"}'
+_IMAGE_MODEL_MAP_RAW = os.getenv("PAKNA_IMAGE_MODEL_MAP", "").strip()
+try:
+    IMAGE_MODEL_MAP = json.loads(_IMAGE_MODEL_MAP_RAW) if _IMAGE_MODEL_MAP_RAW else {}
+except Exception:
+    IMAGE_MODEL_MAP = {}
+
+
+def _http_get_json(url: str, timeout_s: int = 30) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+
+
+def _http_post_json(url: str, payload: dict, timeout_s: int = 600) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        out = json.loads(raw) if raw else {}
+        return out if isinstance(out, dict) else {}
+
+
+def _a1111_checkpoint_from_ui_model(ui_model: str) -> str | None:
+    """Map frontend model tag (e.g. stable-diffusion:xl) to an A1111 checkpoint name."""
+    tag = (ui_model or "").strip()
+    if not tag:
+        return None
+
+    mapped = IMAGE_MODEL_MAP.get(tag)
+    if isinstance(mapped, str) and mapped.strip():
+        return mapped.strip()
+
+    low = tag.lower()
+    if "stable-diffusion:xl" in low or "sdxl" in low or low.endswith(":xl"):
+        # Best-effort: many setups name the XL checkpoint "sdxl".
+        return "sdxl"
+
+    # For stable-diffusion:latest, use whatever default checkpoint A1111 is configured with.
+    if "stable-diffusion:latest" in low or "stable-diffusion" in low:
+        return None
+
+    # Allow passing a raw checkpoint name directly.
+    return tag
+
+
+def _extract_image_progress(obj: dict) -> dict | None:
+    """Normalize progress payloads for SSE.
+
+    For A1111 /sdapi/v1/progress, progress is float 0..1.
+    """
+    if not isinstance(obj, dict):
+        return None
+    prog = obj.get("progress")
+    if isinstance(prog, (int, float)):
+        out: dict = {"status": "progress", "pct": float(prog)}
+        eta = obj.get("eta_relative")
+        if isinstance(eta, (int, float)):
+            out["etaSeconds"] = float(eta)
+        return out
+    return None
+
+
+def _start_image_generation_thread(
+    q: Queue[tuple[str, dict] | None],
+    model: str,
+    prompt: str,
+    negative_prompt: str | None,
+    seed: int | None,
+    num_images: int,
+    steps: int | None,
+    width: int | None,
+    height: int | None,
+    cfg_scale: float | None,
+    sampler_name: str | None,
+    timeout_ms: int,
+) -> None:
+    def producer() -> None:
+        started_at_ms = time.perf_counter() * 1000.0
+        deadline = time.time() + max(5.0, float(timeout_ms) / 1000.0)
+
+        def emit(evt: str, data: dict) -> None:
+            q.put((evt, data))
+
+        try:
+            emit("start", {"model": model})
+
+            if IMAGE_GEN_BACKEND == "disabled":
+                raise RuntimeError("Image generation is disabled on the server")
+            if IMAGE_GEN_BACKEND != "a1111":
+                raise RuntimeError(f"Unsupported image backend: {IMAGE_GEN_BACKEND}")
+
+            final_prompt = (prompt or "").strip()
+
+            checkpoint = _a1111_checkpoint_from_ui_model(model)
+
+            # A1111 returns images at end; stream progress by polling /progress.
+            done_flag = {"done": False}
+            result_holder: dict[str, object] = {}
+
+            def poll_progress() -> None:
+                time.sleep(0.25)
+                while not done_flag["done"]:
+                    if time.time() > deadline:
+                        break
+                    try:
+                        data = _http_get_json(
+                            f"{A1111_BASE_URL}/sdapi/v1/progress?skip_current_image=true",
+                            timeout_s=10,
+                        )
+                        prog = _extract_image_progress(data)
+                        if prog:
+                            emit("progress", {"model": model, **prog})
+                    except Exception:
+                        pass
+                    time.sleep(0.75)
+
+            poller = Thread(target=poll_progress, daemon=True)
+            poller.start()
+
+            try:
+                payload: dict = {
+                    "prompt": final_prompt,
+                    "batch_size": int(num_images),
+                }
+                if negative_prompt and negative_prompt.strip():
+                    payload["negative_prompt"] = negative_prompt.strip()
+                if seed is not None:
+                    payload["seed"] = int(seed)
+                if isinstance(steps, int):
+                    payload["steps"] = int(steps)
+                if isinstance(width, int):
+                    payload["width"] = int(width)
+                if isinstance(height, int):
+                    payload["height"] = int(height)
+                if isinstance(cfg_scale, (int, float)):
+                    payload["cfg_scale"] = float(cfg_scale)
+                if isinstance(sampler_name, str) and sampler_name.strip():
+                    payload["sampler_name"] = sampler_name.strip()
+                if checkpoint:
+                    payload["override_settings"] = {"sd_model_checkpoint": checkpoint}
+
+                out = _http_post_json(
+                    f"{A1111_BASE_URL}/sdapi/v1/txt2img",
+                    payload,
+                    timeout_s=max(30, int(timeout_ms / 1000)),
+                )
+                result_holder["out"] = out
+            finally:
+                done_flag["done"] = True
+                poller.join(timeout=0.5)
+
+            out = result_holder.get("out")
+            if not isinstance(out, dict):
+                raise RuntimeError("Image backend returned an invalid response")
+
+            images = out.get("images")
+            if not isinstance(images, list) or not images:
+                raise RuntimeError("Image backend returned no images")
+
+            emitted = 0
+            for j, b64 in enumerate([s for s in images if isinstance(s, str) and s.strip()]):
+                emitted += 1
+                emit(
+                    "image",
+                    {
+                        "model": model,
+                        "index": 0,
+                        "imageIndex": j,
+                        "dataUrl": f"data:image/png;base64,{b64.strip()}",
+                    },
+                )
+
+            if emitted == 0:
+                raise RuntimeError("Image backend returned empty image payload")
+
+            emit(
+                "end",
+                {
+                    "model": model,
+                    "ok": True,
+                    "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+                },
+            )
+        except urllib.error.HTTPError as exc:
+            try:
+                body_txt = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                body_txt = ""
+            emit(
+                "image_error",
+                {
+                    "model": model,
+                    "error": f"HTTP {exc.code}",
+                    "details": body_txt.strip()[:2000],
+                },
+            )
+            emit("end", {"model": model, "ok": False})
+        except urllib.error.URLError as exc:
+            emit(
+                "image_error",
+                {
+                    "model": model,
+                    "error": "Image backend unreachable",
+                    "hint": "Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on http://127.0.0.1:7860",
+                    "details": str(exc),
+                },
+            )
+            emit("end", {"model": model, "ok": False})
+        except TimeoutError as exc:
+            emit("image_error", {"model": model, "error": str(exc)})
+            emit("end", {"model": model, "ok": False})
+        except Exception as exc:
+            emit("image_error", {"model": model, "error": "Image generation failed", "details": str(exc)})
+            emit("end", {"model": model, "ok": False})
+        finally:
+            q.put(None)
+
+    Thread(target=producer, daemon=True).start()
 
 
 def _ollama_generate(
@@ -986,6 +1219,8 @@ def council_stream_start(request):
     rag = _extract_rag_spec(body)
     web = _extract_web_spec(body)
 
+    fast_final = bool(body.get("fastFinal"))
+
     stream = StreamRequest.objects.create(
         kind=StreamRequest.Kind.COUNCIL,
         payload={
@@ -996,6 +1231,7 @@ def council_stream_start(request):
             "councilRunId": str(council_run.id),
             "rag": rag,
             "web": web,
+            "fastFinal": fast_final,
         },
     )
 
@@ -1024,6 +1260,7 @@ def council_stream(request):
     council_run_id = payload.get("councilRunId")
     rag = payload.get("rag")
     web = payload.get("web")
+    fast_final = bool(payload.get("fastFinal"))
 
     if not isinstance(models, list) or not models:
         return JsonResponse({"error": "invalid stream payload"}, status=400)
@@ -1143,7 +1380,15 @@ def council_stream(request):
             final = {"ok": False, "error": "No model responses available"}
             yield _sse("start", {"model": "council_final", "stage": "final"})
             yield _sse("token", {"model": "council_final", "stage": "final", "token": "No model responses available."})
-            yield _sse("end", {"model": "council_final", "stage": "final", "ok": False})
+            yield _sse(
+                "end",
+                {
+                    "model": "council_final",
+                    "stage": "final",
+                    "ok": False,
+                    "error": "No model responses available",
+                },
+            )
         elif len(ok_answers) < 2:
             best = ok_answers[0]
             final = {
@@ -1156,125 +1401,140 @@ def council_stream(request):
             yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
             yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
         else:
-            # Critiques
-            critiques_by_reviewer: dict[str, dict] = {}
-
-            def _critique_task(reviewer: str) -> dict:
-                critique_prompt = _build_critique_prompt(reviewer, prompt_for_deliberation, ok_answers, history)
-                out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": 256})
-                if out.get("ok") is not True:
-                    return {
-                        "reviewer": reviewer,
-                        "ok": False,
-                        "error": out.get("error"),
-                        "details": out.get("details"),
-                        "metrics": out.get("metrics"),
-                    }
-
-                parsed = _extract_json_object(out.get("text") or "")
-                if not parsed:
-                    return {
-                        "reviewer": reviewer,
-                        "ok": False,
-                        "error": "Failed to parse critique JSON",
-                        "details": _truncate(out.get("text") or "", 2000),
-                        "metrics": out.get("metrics"),
-                    }
-
-                best_model = parsed.get("best_model")
-                if not isinstance(best_model, str) or best_model.strip() not in {a.get("model") for a in ok_answers}:
-                    return {
-                        "reviewer": reviewer,
-                        "ok": False,
-                        "error": "Invalid best_model in critique",
-                        "details": json.dumps(parsed)[:2000],
-                        "metrics": out.get("metrics"),
-                    }
-
-                return {
-                    "reviewer": reviewer,
-                    "ok": True,
-                    "best_model": best_model.strip(),
-                    "scores": parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {},
-                    "notes": parsed.get("notes") if isinstance(parsed.get("notes"), dict) else {},
-                    "improvements": parsed.get("improvements") if isinstance(parsed.get("improvements"), str) else "",
-                    "metrics": out.get("metrics"),
-                }
-
-            with ThreadPoolExecutor(max_workers=min(4, len(ok_answers))) as pool:
-                futures = {pool.submit(_critique_task, a.get("model")): a.get("model") for a in ok_answers}
-                for fut in as_completed(futures):
-                    reviewer = futures[fut]
-                    try:
-                        critiques_by_reviewer[reviewer] = fut.result()
-                    except Exception as exc:
-                        critiques_by_reviewer[reviewer] = {
-                            "reviewer": reviewer,
-                            "ok": False,
-                            "error": "Internal error",
-                            "details": str(exc),
-                        }
-
-            critiques = [critiques_by_reviewer[a.get("model")] for a in ok_answers]
-            ok_critiques = [c for c in critiques if c.get("ok") is True]
-            votes: dict[str, int] = {a.get("model"): 0 for a in ok_answers}
-            for c in ok_critiques:
-                bm = c.get("best_model")
-                if isinstance(bm, str) and bm in votes:
-                    votes[bm] += 1
-
-            # Prefer a vision-capable winner when an image is present and at least one vision model answered.
-            if images_b64:
-                vision_ok = [a for a in ok_answers if _is_vision_model(a.get("model") or "")]
-                if vision_ok:
-                    vision_votes = {m.get("model"): votes.get(m.get("model"), 0) for m in vision_ok}
-                    best_model = max(vision_votes.items(), key=lambda kv: kv[1])[0]
-                else:
-                    best_model = max(votes.items(), key=lambda kv: kv[1])[0]
-            else:
-                best_model = max(votes.items(), key=lambda kv: kv[1])[0]
-
-            # Stream final synthesis
-            final_prompt = _build_final_prompt(prompt_for_deliberation, best_model, ok_answers, ok_critiques, history)
-            yield _sse("start", {"model": "council_final", "stage": "final", "bestModel": best_model})
-
-            full_final = ""
-            last_done_obj: dict | None = None
-            try:
-                for obj in _ollama_stream(best_model, final_prompt, options={"num_predict": 384}):
-                    if obj.get("done") is True:
-                        last_done_obj = obj
-                        break
-                    chunk = obj.get("response") or ""
-                    if not isinstance(chunk, str) or not chunk:
-                        continue
-                    full_final += chunk
-                    yield _sse("token", {"model": "council_final", "stage": "final", "token": chunk})
-
+            if fast_final:
+                # Fast path: pick the longest OK answer (usually more detailed) and return it
+                # without critiques/voting to keep latency low for downstream tasks.
+                best = max(ok_answers, key=lambda a: len((a.get("text") or "")))
+                best_model = best.get("model")
                 final = {
                     "ok": True,
                     "model": best_model,
-                    "text": full_final,
-                    "votes": votes,
-                    "metrics": {
-                        "evalCount": (last_done_obj or {}).get("eval_count"),
-                        "totalDurationNs": (last_done_obj or {}).get("total_duration"),
-                        "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
-                    },
+                    "text": best.get("text") or "",
+                    "reason": "fastFinal enabled; skipping critiques",
                 }
-                yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
-            except Exception:
-                # Fallback to best initial answer
-                best_answer = next((a for a in ok_answers if a.get("model") == best_model), ok_answers[0])
-                final = {
-                    "ok": True,
-                    "model": best_model,
-                    "text": best_answer.get("text") or "",
-                    "votes": votes,
-                    "reason": "Final synthesis failed; returning selected best initial answer",
-                }
+                yield _sse("start", {"model": "council_final", "stage": "final", "bestModel": best_model})
                 yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
                 yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+            else:
+                # Critiques
+                critiques_by_reviewer: dict[str, dict] = {}
+
+                def _critique_task(reviewer: str) -> dict:
+                    critique_prompt = _build_critique_prompt(reviewer, prompt_for_deliberation, ok_answers, history)
+                    out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": 256})
+                    if out.get("ok") is not True:
+                        return {
+                            "reviewer": reviewer,
+                            "ok": False,
+                            "error": out.get("error"),
+                            "details": out.get("details"),
+                            "metrics": out.get("metrics"),
+                        }
+
+                    parsed = _extract_json_object(out.get("text") or "")
+                    if not parsed:
+                        return {
+                            "reviewer": reviewer,
+                            "ok": False,
+                            "error": "Failed to parse critique JSON",
+                            "details": _truncate(out.get("text") or "", 2000),
+                            "metrics": out.get("metrics"),
+                        }
+
+                    best_model = parsed.get("best_model")
+                    if not isinstance(best_model, str) or best_model.strip() not in {a.get("model") for a in ok_answers}:
+                        return {
+                            "reviewer": reviewer,
+                            "ok": False,
+                            "error": "Invalid best_model in critique",
+                            "details": json.dumps(parsed)[:2000],
+                            "metrics": out.get("metrics"),
+                        }
+
+                    return {
+                        "reviewer": reviewer,
+                        "ok": True,
+                        "best_model": best_model.strip(),
+                        "scores": parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {},
+                        "notes": parsed.get("notes") if isinstance(parsed.get("notes"), dict) else {},
+                        "improvements": parsed.get("improvements") if isinstance(parsed.get("improvements"), str) else "",
+                        "metrics": out.get("metrics"),
+                    }
+
+                with ThreadPoolExecutor(max_workers=min(4, len(ok_answers))) as pool:
+                    futures = {pool.submit(_critique_task, a.get("model")): a.get("model") for a in ok_answers}
+                    for fut in as_completed(futures):
+                        reviewer = futures[fut]
+                        try:
+                            critiques_by_reviewer[reviewer] = fut.result()
+                        except Exception as exc:
+                            critiques_by_reviewer[reviewer] = {
+                                "reviewer": reviewer,
+                                "ok": False,
+                                "error": "Internal error",
+                                "details": str(exc),
+                            }
+
+                critiques = [critiques_by_reviewer[a.get("model")] for a in ok_answers]
+                ok_critiques = [c for c in critiques if c.get("ok") is True]
+                votes: dict[str, int] = {a.get("model"): 0 for a in ok_answers}
+                for c in ok_critiques:
+                    bm = c.get("best_model")
+                    if isinstance(bm, str) and bm in votes:
+                        votes[bm] += 1
+
+                # Prefer a vision-capable winner when an image is present and at least one vision model answered.
+                if images_b64:
+                    vision_ok = [a for a in ok_answers if _is_vision_model(a.get("model") or "")]
+                    if vision_ok:
+                        vision_votes = {m.get("model"): votes.get(m.get("model"), 0) for m in vision_ok}
+                        best_model = max(vision_votes.items(), key=lambda kv: kv[1])[0]
+                    else:
+                        best_model = max(votes.items(), key=lambda kv: kv[1])[0]
+                else:
+                    best_model = max(votes.items(), key=lambda kv: kv[1])[0]
+
+                # Stream final synthesis
+                final_prompt = _build_final_prompt(prompt_for_deliberation, best_model, ok_answers, ok_critiques, history)
+                yield _sse("start", {"model": "council_final", "stage": "final", "bestModel": best_model})
+
+                full_final = ""
+                last_done_obj: dict | None = None
+                try:
+                    for obj in _ollama_stream(best_model, final_prompt, options={"num_predict": 384}):
+                        if obj.get("done") is True:
+                            last_done_obj = obj
+                            break
+                        chunk = obj.get("response") or ""
+                        if not isinstance(chunk, str) or not chunk:
+                            continue
+                        full_final += chunk
+                        yield _sse("token", {"model": "council_final", "stage": "final", "token": chunk})
+
+                    final = {
+                        "ok": True,
+                        "model": best_model,
+                        "text": full_final,
+                        "votes": votes,
+                        "metrics": {
+                            "evalCount": (last_done_obj or {}).get("eval_count"),
+                            "totalDurationNs": (last_done_obj or {}).get("total_duration"),
+                            "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
+                        },
+                    }
+                    yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+                except Exception:
+                    # Fallback to best initial answer
+                    best_answer = next((a for a in ok_answers if a.get("model") == best_model), ok_answers[0])
+                    final = {
+                        "ok": True,
+                        "model": best_model,
+                        "text": best_answer.get("text") or "",
+                        "votes": votes,
+                        "reason": "Final synthesis failed; returning selected best initial answer",
+                    }
+                    yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
+                    yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
 
         # Persist best-effort
         if isinstance(council_run_id, str) and council_run_id:
@@ -1286,6 +1546,231 @@ def council_stream(request):
                 )
             except Exception:
                 pass
+
+    resp = StreamingHttpResponse(gen(), content_type="text/event-stream")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-Accel-Buffering"] = "no"
+    return resp
+
+
+@csrf_exempt
+def image_generate_start(request):
+    """POST /api/image/generate/start/ -> returns a stream id for image generation SSE.
+
+    Body:
+      {
+        "model": "flux",
+        "prompt": "...",
+        "negativePrompt": "optional",
+        "seed": 123,
+        "numImages": 1,
+                "steps": 10,
+                "width": 512,
+                "height": 512,
+                "cfgScale": 7.0,
+                "samplerName": "Euler a",
+        "timeoutMs": 240000
+      }
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    if not isinstance(body, dict):
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    model = body.get("model")
+    prompt = body.get("prompt")
+    negative_prompt = body.get("negativePrompt")
+    seed = body.get("seed")
+    num_images = body.get("numImages")
+    steps = body.get("steps")
+    width = body.get("width")
+    height = body.get("height")
+    cfg_scale = body.get("cfgScale")
+    sampler_name = body.get("samplerName")
+    timeout_ms = body.get("timeoutMs")
+
+    model = model.strip() if isinstance(model, str) else ""
+    prompt = prompt.strip() if isinstance(prompt, str) else ""
+    negative_prompt = negative_prompt.strip() if isinstance(negative_prompt, str) else None
+    seed_val: int | None = None
+    if isinstance(seed, int):
+        seed_val = seed
+    elif isinstance(seed, str) and seed.strip().isdigit():
+        seed_val = int(seed.strip())
+
+    n = 1
+    if isinstance(num_images, int):
+        n = num_images
+    elif isinstance(num_images, str) and num_images.strip().isdigit():
+        n = int(num_images.strip())
+    n = max(1, min(4, n))
+
+    steps_val: int | None = None
+    if isinstance(steps, int):
+        steps_val = steps
+    elif isinstance(steps, str) and steps.strip().isdigit():
+        steps_val = int(steps.strip())
+    if steps_val is not None:
+        steps_val = max(1, min(100, steps_val))
+
+    width_val: int | None = None
+    if isinstance(width, int):
+        width_val = width
+    elif isinstance(width, str) and width.strip().isdigit():
+        width_val = int(width.strip())
+    if width_val is not None:
+        width_val = max(64, min(2048, width_val))
+
+    height_val: int | None = None
+    if isinstance(height, int):
+        height_val = height
+    elif isinstance(height, str) and height.strip().isdigit():
+        height_val = int(height.strip())
+    if height_val is not None:
+        height_val = max(64, min(2048, height_val))
+
+    cfg_scale_val: float | None = None
+    if isinstance(cfg_scale, (int, float)):
+        cfg_scale_val = float(cfg_scale)
+    elif isinstance(cfg_scale, str):
+        try:
+            cfg_scale_val = float(cfg_scale.strip())
+        except Exception:
+            cfg_scale_val = None
+    if cfg_scale_val is not None:
+        cfg_scale_val = max(1.0, min(30.0, cfg_scale_val))
+
+    sampler_name_val = sampler_name.strip() if isinstance(sampler_name, str) and sampler_name.strip() else None
+
+    t_ms = 240_000
+    if isinstance(timeout_ms, int):
+        t_ms = timeout_ms
+    elif isinstance(timeout_ms, str) and timeout_ms.strip().isdigit():
+        t_ms = int(timeout_ms.strip())
+    t_ms = max(10_000, min(600_000, t_ms))
+
+    if not prompt:
+        return JsonResponse({"error": "prompt is required"}, status=400)
+    if not model:
+        return JsonResponse({"error": "model is required"}, status=400)
+
+    stream = StreamRequest.objects.create(
+        kind=StreamRequest.Kind.IMAGE,
+        payload={
+            "model": model,
+            "prompt": prompt,
+            "negativePrompt": negative_prompt,
+            "seed": seed_val,
+            "numImages": n,
+            "steps": steps_val,
+            "width": width_val,
+            "height": height_val,
+            "cfgScale": cfg_scale_val,
+            "samplerName": sampler_name_val,
+            "timeoutMs": t_ms,
+        },
+    )
+    return JsonResponse({"id": str(stream.id)})
+
+
+def image_generate_stream(request):
+    """GET /api/image/generate/stream/?id=... -> SSE progress + image events."""
+    stream_id = request.GET.get("id")
+    if not stream_id:
+        return JsonResponse({"error": "id is required"}, status=400)
+
+    try:
+        sr = StreamRequest.objects.get(id=stream_id, kind=StreamRequest.Kind.IMAGE)
+    except Exception:
+        return JsonResponse({"error": "stream not found"}, status=404)
+
+    payload = sr.payload if isinstance(sr.payload, dict) else {}
+    model = (payload.get("model") or "").strip()
+    prompt = (payload.get("prompt") or "").strip()
+    negative_prompt = payload.get("negativePrompt")
+    negative_prompt = negative_prompt.strip() if isinstance(negative_prompt, str) and negative_prompt.strip() else None
+    seed = payload.get("seed")
+    seed_val: int | None = seed if isinstance(seed, int) else None
+    num_images = payload.get("numImages")
+    n = int(num_images) if isinstance(num_images, int) else 1
+    n = max(1, min(4, n))
+
+    steps = payload.get("steps")
+    steps_val: int | None = int(steps) if isinstance(steps, int) else None
+    if steps_val is not None:
+        steps_val = max(1, min(100, steps_val))
+
+    width = payload.get("width")
+    width_val: int | None = int(width) if isinstance(width, int) else None
+    if width_val is not None:
+        width_val = max(64, min(2048, width_val))
+
+    height = payload.get("height")
+    height_val: int | None = int(height) if isinstance(height, int) else None
+    if height_val is not None:
+        height_val = max(64, min(2048, height_val))
+
+    cfg_scale = payload.get("cfgScale")
+    cfg_scale_val: float | None = float(cfg_scale) if isinstance(cfg_scale, (int, float)) else None
+    if cfg_scale_val is not None:
+        cfg_scale_val = max(1.0, min(30.0, cfg_scale_val))
+
+    sampler_name = payload.get("samplerName")
+    sampler_name_val = sampler_name.strip() if isinstance(sampler_name, str) and sampler_name.strip() else None
+    timeout_ms = payload.get("timeoutMs")
+    t_ms = int(timeout_ms) if isinstance(timeout_ms, int) else 240_000
+    t_ms = max(10_000, min(600_000, t_ms))
+
+    if not model or not prompt:
+        return JsonResponse({"error": "invalid stream payload"}, status=400)
+
+    q: Queue[tuple[str, dict] | None] = Queue()
+    _start_image_generation_thread(
+        q=q,
+        model=model,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        seed=seed_val,
+        num_images=n,
+        steps=steps_val,
+        width=width_val,
+        height=height_val,
+        cfg_scale=cfg_scale_val,
+        sampler_name=sampler_name_val,
+        timeout_ms=t_ms,
+    )
+
+    def gen():
+        # If the producer is slow, keep the connection alive.
+        while True:
+            try:
+                item = q.get(timeout=15)
+            except Empty:
+                yield ": ping\n\n"
+                continue
+
+            if item is None:
+                break
+            event, data = item
+            yield _sse(event, data)
+            if event == "end":
+                # Drain any queued tail quickly (best-effort) then close.
+                try:
+                    while True:
+                        tail = q.get_nowait()
+                        if tail is None:
+                            break
+                        e2, d2 = tail
+                        yield _sse(e2, d2)
+                except Exception:
+                    pass
+                break
 
     resp = StreamingHttpResponse(gen(), content_type="text/event-stream")
     resp["Cache-Control"] = "no-cache"

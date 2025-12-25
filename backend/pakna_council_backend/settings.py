@@ -17,7 +17,10 @@ SECRET_KEY = "django-insecure-please-change-this-key"
 
 DEBUG = True
 
-ALLOWED_HOSTS: list[str] = []
+ALLOWED_HOSTS: list[str] = ['127.0.0.1',
+    'localhost',
+    '.ngrok.io',
+    'unconvulsive-radia-lacunal.ngrok-free.dev', ]
 
 INSTALLED_APPS = [
     "django.contrib.admin",

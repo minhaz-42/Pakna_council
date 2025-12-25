@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { useCouncilStore } from "../store/councilStore";
 import { ModelResponseCard } from "./ModelResponseCard";
+import { ImageMessage } from "./ImageMessage";
 
 export function ChatPanel() {
   const { activeSessionId, messages, models, markVerdict } = useCouncilStore();
@@ -77,6 +78,21 @@ export function ChatPanel() {
                     </div>
                   </div>
                 </div>
+
+                {(() => {
+                  const img = round.modelById.get("image_gen");
+                  if (!img) return null;
+                  if (img.imageDataUrl) return <ImageMessage dataUrl={img.imageDataUrl} />;
+                  if (!img.text?.trim()) return null;
+                  return (
+                    <div className="rounded-xl border border-council-border bg-black/20 p-4">
+                      <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
+                        Image Generation
+                      </div>
+                      <div className="whitespace-pre-wrap text-sm leading-relaxed">{img.text}</div>
+                    </div>
+                  );
+                })()}
 
                 <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                   {models.map((m) => {

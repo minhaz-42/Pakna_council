@@ -81,6 +81,8 @@ type CouncilState = {
   setRagDirectoryPath: (path: string) => void;
   indexRagDirectory: () => Promise<void>;
 
+  refinePromptForImage: (basePrompt: string) => Promise<string>;
+
   sendUserMessage: (text: string, imageDataUrl?: string) => void;
   sendCameraMotionToCouncil: (visionSummary: string, imageDataUrl?: string) => Promise<void>;
   regenerateLastPrompt: () => void;
@@ -127,6 +129,298 @@ export const useCouncilStore = create<CouncilState>()(
         set((state) => ({ rag: { ...state.rag, enabled: !state.rag.enabled } })),
 
       toggleWeb: () => set((state) => ({ webEnabled: !state.webEnabled })),
+
+      refinePromptForImage: async (basePrompt) => {
+        const prompt = (basePrompt || "").trim();
+        if (!prompt) throw new Error("Prompt is required");
+
+        const { activeSessionId } = get();
+        const targetModels = get().models;
+
+        const tags = targetModels
+          .map((m) => (m.ollamaModel ?? "").trim())
+          .filter(Boolean);
+        if (tags.length === 0) throw new Error("No council models configured");
+
+        const promptEngineerInstruction =
+          "You are an expert Stable Diffusion prompt engineer. " +
+          "Rewrite the user request into a vivid, highly visual image prompt suitable for Stable Diffusion. " +
+          "Include style, lighting, composition, lens/camera hints, and key details. " +
+          "Return ONLY the final prompt text (no markdown, no explanations).\n\n" +
+          `USER_REQUEST:\n${prompt}`;
+
+        // Create per-model placeholders (so UI shows each refined prompt).
+        const responseIdByModelId = new Map<string, string>();
+        const startedAtMsByModelId = new Map<string, number>();
+        const placeholderMessages: ChatMessage[] = [];
+
+        for (const model of targetModels) {
+          const responseId = uid("r");
+          responseIdByModelId.set(model.id, responseId);
+          const startedAtMs = performance.now();
+          startedAtMsByModelId.set(model.id, startedAtMs);
+          placeholderMessages.push({
+            id: responseId,
+            sessionId: activeSessionId,
+            role: "model",
+            modelId: model.id,
+            createdAtIso: nowIso(),
+            text: "",
+            verdict: "unmarked",
+          });
+        }
+
+        const finalResponseId = uid("final");
+        const finalMessage: ChatMessage = {
+          id: finalResponseId,
+          sessionId: activeSessionId,
+          role: "model",
+          modelId: "council_final",
+          createdAtIso: nowIso(),
+          text: "Refining prompt…",
+          verdict: "unmarked",
+        };
+
+        // Mark models as processing + append placeholders.
+        set((state) => ({
+          models: state.models.map((m) => {
+            const startedAtMs = startedAtMsByModelId.get(m.id);
+            if (startedAtMs === undefined) return m;
+            return {
+              ...m,
+              status: "processing",
+              metrics: {
+                tokens: 0,
+                startedAtMs,
+              },
+            };
+          }),
+          messages: [...state.messages, ...placeholderMessages, finalMessage],
+        }));
+
+        // Buffered streaming appends to avoid re-rendering on every token.
+        const pendingByMessageId = new Map<string, string>();
+        let rafId: number | null = null;
+
+        const flushPending = () => {
+          rafId = null;
+          if (pendingByMessageId.size === 0) return;
+          const chunksById = new Map(pendingByMessageId);
+          pendingByMessageId.clear();
+          useCouncilStore.setState((s) => ({
+            messages: s.messages.map((m) => {
+              const add = chunksById.get(m.id);
+              if (!add) return m;
+              return { ...m, text: (m.text || "") + add };
+            }),
+          }));
+        };
+
+        const bufferAppend = (messageId: string, chunk: string) => {
+          if (!chunk) return;
+          pendingByMessageId.set(messageId, (pendingByMessageId.get(messageId) || "") + chunk);
+          if (rafId === null) rafId = requestAnimationFrame(flushPending);
+        };
+
+        // 5 minute inactivity timeout.
+        const INACTIVITY_TIMEOUT_MS = 5 * 60_000;
+
+        const startRes = await fetch("/api/council/stream/start/", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: promptEngineerInstruction,
+            models: tags,
+            history: [],
+            fastFinal: true,
+          }),
+        });
+
+        const startPayload = await startRes.json().catch(() => null);
+        if (!startRes.ok || !startPayload?.id) {
+          const details = startPayload?.details || startPayload?.error || `HTTP ${startRes.status}`;
+          throw new Error(details);
+        }
+
+        const streamId: string = startPayload.id;
+
+        return await new Promise<string>((resolve, reject) => {
+          const es = new EventSource(`/api/council/stream/?id=${encodeURIComponent(streamId)}`);
+
+          const modelIdByTag = new Map<string, string>();
+          for (const m of targetModels) {
+            const tag = (m.ollamaModel ?? "").trim();
+            if (tag) modelIdByTag.set(tag, m.id);
+          }
+
+          let finalText = "";
+          let answerEnds = 0;
+          let finalEnded = false;
+          let timer: number | null = null;
+
+          const cleanup = () => {
+            if (timer !== null) window.clearTimeout(timer);
+            timer = null;
+          };
+
+          const resetTimer = () => {
+            if (timer !== null) window.clearTimeout(timer);
+            timer = window.setTimeout(() => {
+              try {
+                es.close();
+              } catch {
+                // ignore
+              }
+              reject(new Error("Timed out (5 min) waiting for council prompt refinement"));
+            }, INACTIVITY_TIMEOUT_MS);
+          };
+
+          const maybeFinish = () => {
+            if (answerEnds >= tags.length && finalEnded) {
+              cleanup();
+              es.close();
+              const out = (finalText || "").trim();
+              if (!out) {
+                reject(new Error("Council returned an empty refined prompt"));
+                return;
+              }
+              resolve(out);
+            }
+          };
+
+          resetTimer();
+
+          es.addEventListener("start", (evt) => {
+            resetTimer();
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              if (data?.model === "council_final" && data?.stage === "final") {
+                useCouncilStore.setState((s) => ({
+                  messages: s.messages.map((m) => (m.id === finalResponseId ? { ...m, text: "" } : m)),
+                }));
+              }
+            } catch {
+              // ignore
+            }
+          });
+
+          es.addEventListener("token", (evt) => {
+            resetTimer();
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              const stage = data?.stage;
+              const token: string = data?.token || "";
+              if (!token) return;
+
+              if (data?.model === "council_final" && stage === "final") {
+                finalText += token;
+                bufferAppend(finalResponseId, token);
+                return;
+              }
+
+              const tag: string = data?.model || "";
+              const modelId = modelIdByTag.get(tag);
+              if (!modelId) return;
+              const responseId = responseIdByModelId.get(modelId);
+              if (!responseId) return;
+              bufferAppend(responseId, token);
+
+              useCouncilStore.setState((s) => ({
+                models: s.models.map((m) =>
+                  m.id === modelId
+                    ? { ...m, metrics: { ...m.metrics, tokens: (m.metrics.tokens ?? 0) + 1 } }
+                    : m
+                ),
+              }));
+            } catch {
+              // ignore
+            }
+          });
+
+          es.addEventListener("end", (evt) => {
+            resetTimer();
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              const stage = data?.stage;
+              const ok: boolean = Boolean(data?.ok);
+
+              if (data?.model === "council_final" && stage === "final") {
+                finalEnded = true;
+                if (!ok) {
+                  const errMsg = data?.error || "Council refinement failed";
+                  useCouncilStore.setState((s) => ({
+                    messages: s.messages.map((m) =>
+                      m.id === finalResponseId && !m.text.trim().length
+                        ? { ...m, text: String(errMsg) }
+                        : m
+                    ),
+                  }));
+                }
+                maybeFinish();
+                return;
+              }
+
+              if (stage === "answer") {
+                answerEnds += 1;
+
+                const tag: string = data?.model || "";
+                const modelId = modelIdByTag.get(tag);
+                if (modelId) {
+                  const responseId = responseIdByModelId.get(modelId);
+                  if (responseId && !ok) {
+                    useCouncilStore.setState((s) => ({
+                      messages: s.messages.map((m) =>
+                        m.id === responseId && !m.text.trim().length
+                          ? {
+                              ...m,
+                              text: (data?.error || "Model failed") as string,
+                            }
+                          : m
+                      ),
+                    }));
+                  }
+
+                  useCouncilStore.setState((s) => ({
+                    models: s.models.map((m) =>
+                      m.id === modelId
+                        ? {
+                            ...m,
+                            status: ok ? "completed" : "error",
+                            metrics: {
+                              ...m.metrics,
+                              firstTokenAtMs: data?.metrics?.firstTokenAtMs ?? m.metrics.firstTokenAtMs,
+                              completedAtMs: data?.metrics?.completedAtMs ?? performance.now(),
+                            },
+                          }
+                        : m
+                    ),
+                  }));
+                }
+
+                maybeFinish();
+              }
+            } catch (e) {
+              cleanup();
+              try {
+                es.close();
+              } catch {
+                // ignore
+              }
+              reject(e);
+            }
+          });
+
+          es.onerror = () => {
+            cleanup();
+            try {
+              es.close();
+            } catch {
+              // ignore
+            }
+            reject(new Error("Council stream connection failed"));
+          };
+        });
+      },
 
       setRagDirectoryPath: (path) =>
         set((state) => ({ rag: { ...state.rag, directoryPath: path } })),

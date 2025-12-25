@@ -1,0 +1,59 @@
+export type ImageGenerateStartRequest = {
+  model: string;
+  prompt: string;
+  negativePrompt?: string;
+  seed?: number;
+  numImages?: number;
+  steps?: number;
+  width?: number;
+  height?: number;
+  cfgScale?: number;
+  samplerName?: string;
+  timeoutMs?: number;
+};
+
+export type ImageGenerateStartResponse = { id: string };
+
+export type ImageStreamProgressEvent = {
+  model?: string;
+  status?: string;
+  pct?: number;
+  completed?: number;
+  total?: number;
+  index?: number;
+};
+
+export type ImageStreamImageEvent = {
+  model?: string;
+  index?: number;
+  imageIndex?: number;
+  dataUrl: string;
+};
+
+export type ImageStreamErrorEvent = {
+  model?: string;
+  error: string;
+  details?: string;
+  hint?: string;
+};
+
+export async function startImageGeneration(
+  req: ImageGenerateStartRequest
+): Promise<ImageGenerateStartResponse> {
+  const res = await fetch("/api/image/generate/start/", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+
+  const payload = await res.json().catch(() => null);
+  if (!res.ok || !payload?.id) {
+    const msg = payload?.error || payload?.details || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return payload as ImageGenerateStartResponse;
+}
+
+export function openImageGenerationStream(id: string): EventSource {
+  return new EventSource(`/api/image/generate/stream/?id=${encodeURIComponent(id)}`);
+}

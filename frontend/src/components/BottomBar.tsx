@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useCouncilStore } from "../store/councilStore";
 import type { CouncilMode } from "../types";
+import { defaultImageModels, useImageStore } from "../stores/imageStore";
 
 const modes: Array<{ id: CouncilMode; label: string }> = [
   { id: "research", label: "Research" },
@@ -23,6 +24,16 @@ export function BottomBar() {
     messages,
     rag,
   } = useCouncilStore();
+  const {
+    enabled: imageMode,
+    toggleEnabled: toggleImageMode,
+    selectedModelTag: imageModelTag,
+    setSelectedModelTag: setImageModelTag,
+    generating: imageGenerating,
+    progressText: imageProgressText,
+    error: imageError,
+    generateImage,
+  } = useImageStore();
   const [text, setText] = useState("");
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -365,8 +376,8 @@ export function BottomBar() {
   }, [mode, selectedModelName]);
 
   const placeholder = useMemo(
-    () => (mode === "council" ? "Ask the council…" : "Ask the model…"),
-    [mode]
+    () => (imageMode ? "Describe an image to generate…" : mode === "council" ? "Ask the council…" : "Ask the model…"),
+    [mode, imageMode]
   );
 
   const lastUserText = useMemo(() => {
@@ -600,6 +611,22 @@ export function BottomBar() {
             Web
           </button>
 
+          <button
+            className={
+              "rounded-md px-3 py-1 text-xs " +
+              (imageMode
+                ? "bg-council-blue font-semibold text-white"
+                : "border border-council-border text-council-muted hover:text-council-text")
+            }
+            onClick={() => {
+              toggleImageMode();
+              showNote(!imageMode ? "Image generation ON" : "Image generation OFF");
+            }}
+            type="button"
+          >
+            Image Gen
+          </button>
+
           <div className="mx-2 h-5 w-px bg-council-border" />
 
           <div className="flex items-center gap-2">
@@ -631,6 +658,20 @@ export function BottomBar() {
             Regenerate
           </button>
 
+          {imageMode ? (
+            <select
+              value={imageModelTag}
+              onChange={(e) => setImageModelTag(e.target.value)}
+              className="rounded-md border border-council-border bg-black/30 px-2 py-1 text-xs text-council-text"
+            >
+              {defaultImageModels.map((m) => (
+                <option key={m.id} value={m.tag}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
           <input
             ref={fileInputRef}
             type="file"
@@ -650,25 +691,30 @@ export function BottomBar() {
             }}
           />
 
-          <button
-            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            Image
-          </button>
+          {!imageMode ? (
+            <button
+              className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
+              onClick={() => fileInputRef.current?.click()}
+              type="button"
+            >
+              Image
+            </button>
+          ) : null}
 
-          <button
-            className={
-              "rounded-md border px-3 py-1 text-xs " +
-              (cameraOn
-                ? "border-council-blue bg-council-blue/20 text-white"
-                : "border-council-border text-council-muted hover:text-council-text")
-            }
-            onClick={() => setCameraOn((v) => !v)}
-            type="button"
-          >
-            Camera
-          </button>
+          {!imageMode ? (
+            <button
+              className={
+                "rounded-md border px-3 py-1 text-xs " +
+                (cameraOn
+                  ? "border-council-blue bg-council-blue/20 text-white"
+                  : "border-council-border text-council-muted hover:text-council-text")
+              }
+              onClick={() => setCameraOn((v) => !v)}
+              type="button"
+            >
+              Camera
+            </button>
+          ) : null}
           <button
             className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
             onClick={() => {
@@ -687,14 +733,22 @@ export function BottomBar() {
           </button>
         </div>
 
-        {actionNote ? (
-          <div className="text-xs text-council-muted">{actionNote}</div>
+        {actionNote ? <div className="text-xs text-council-muted">{actionNote}</div> : null}
+        {imageMode && (imageError || imageProgressText) ? (
+          <div className="text-xs text-council-muted">
+            {imageError ? <span className="text-council-red">{imageError}</span> : imageProgressText}
+          </div>
         ) : null}
 
         <form
           className="flex items-center gap-2"
           onSubmit={(e) => {
             e.preventDefault();
+            if (imageMode) {
+              void generateImage(text);
+              setText("");
+              return;
+            }
             sendUserMessage(text, imageDataUrl ?? undefined);
             setText("");
             setImageDataUrl(null);
@@ -709,8 +763,9 @@ export function BottomBar() {
           <button
             type="submit"
             className="rounded-lg bg-council-blue px-4 py-3 text-sm font-semibold text-white"
+            disabled={imageMode && imageGenerating}
           >
-            Send
+            {imageMode ? (imageGenerating ? "Generating…" : "Generate") : "Send"}
           </button>
         </form>
 

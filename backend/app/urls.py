@@ -14,6 +14,9 @@ urlpatterns = [
     path("api/council/stream/start/", views.council_stream_start, name="council-stream-start"),
     path("api/council/stream/", views.council_stream, name="council-stream"),
 
+    path("api/image/generate/start/", views.image_generate_start, name="image-generate-start"),
+    path("api/image/generate/stream/", views.image_generate_stream, name="image-generate-stream"),
+
     re_path(r"^assets/(?P<path>.*)$", views.frontend_assets, name="frontend-assets"),
     re_path(r"^(?P<path>favicon\.ico|vite\.svg)$", views.frontend_root_file, name="frontend-root-file"),
 
