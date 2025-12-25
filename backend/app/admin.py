@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from django.contrib import admin
 
-from .models import ChatMessage, ChatSession, CouncilRun, StreamRequest
+from .models import ChatMessage, ChatSession, CouncilRun, RagIndex, StreamRequest
 
 
 @admin.register(ChatSession)
@@ -32,3 +32,10 @@ class StreamRequestAdmin(admin.ModelAdmin):
     list_display = ("created_at", "kind", "id")
     list_filter = ("kind",)
     ordering = ("-created_at",)
+
+
+@admin.register(RagIndex)
+class RagIndexAdmin(admin.ModelAdmin):
+    list_display = ("updated_at", "directory_path", "truncated")
+    search_fields = ("directory_path",)
+    ordering = ("-updated_at",)

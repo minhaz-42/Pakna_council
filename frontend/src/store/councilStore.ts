@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { persist } from "zustand/middleware";
 
 import { defaultModels, defaultSessions } from "../mockData";
 import type {
@@ -57,6 +58,8 @@ type RAGState = {
   enabled: boolean;
   directoryPath: string;
   indexedFiles: Array<{ name: string; sizeBytes: number }>;
+  indexing: boolean;
+  error: string | null;
 };
 
 type CouncilState = {
@@ -67,69 +70,417 @@ type CouncilState = {
   messages: ChatMessage[];
   selectedModelId: string;
   rag: RAGState;
+  webEnabled: boolean;
 
   createSession: () => void;
   setActiveSessionId: (id: string) => void;
   setMode: (mode: CouncilMode) => void;
   setSelectedModelId: (modelId: string) => void;
   toggleRag: () => void;
+  toggleWeb: () => void;
   setRagDirectoryPath: (path: string) => void;
-  addIndexedFile: (name: string, sizeBytes: number) => void;
+  indexRagDirectory: () => Promise<void>;
 
   sendUserMessage: (text: string, imageDataUrl?: string) => void;
+  sendCameraMotionToCouncil: (visionSummary: string, imageDataUrl?: string) => Promise<void>;
   regenerateLastPrompt: () => void;
   markVerdict: (messageId: string, verdict: Verdict) => void;
 };
 
-const seedIndexedFiles: RAGState["indexedFiles"] = [
-  { name: "contacts.txt", sizeBytes: 7320 },
-  { name: "indexed_directories.json", sizeBytes: 1542 },
-];
+const seedIndexedFiles: RAGState["indexedFiles"] = [];
 
-export const useCouncilStore = create<CouncilState>((set, get) => ({
-  mode: "council",
-  sessions: defaultSessions,
-  activeSessionId: defaultSessions[0]?.id ?? "s-001",
-  models: defaultModels,
-  messages: [],
-  selectedModelId: defaultModels[0]?.id ?? "qwen-awq",
-  rag: {
-    enabled: false,
-    directoryPath: "",
-    indexedFiles: seedIndexedFiles,
-  },
-
-  createSession: () => {
-    const session: ChatSession = {
-      id: uid("s"),
-      title: "New session",
-      createdAtIso: nowIso(),
-    };
-    set((state) => ({
-      sessions: [session, ...state.sessions],
-      activeSessionId: session.id,
-    }));
-  },
-
-  setActiveSessionId: (id) => set({ activeSessionId: id }),
-  setMode: (mode) => set({ mode }),
-  setSelectedModelId: (modelId) => set({ selectedModelId: modelId }),
-
-  toggleRag: () =>
-    set((state) => ({ rag: { ...state.rag, enabled: !state.rag.enabled } })),
-
-  setRagDirectoryPath: (path) =>
-    set((state) => ({ rag: { ...state.rag, directoryPath: path } })),
-
-  addIndexedFile: (name, sizeBytes) =>
-    set((state) => ({
+export const useCouncilStore = create<CouncilState>()(
+  persist(
+    (set, get): CouncilState => ({
+      mode: "council",
+      sessions: defaultSessions,
+      activeSessionId: defaultSessions[0]?.id ?? "s-001",
+      models: defaultModels,
+      messages: [],
+      selectedModelId: defaultModels[0]?.id ?? "qwen-awq",
       rag: {
-        ...state.rag,
-        indexedFiles: [{ name, sizeBytes }, ...state.rag.indexedFiles],
+        enabled: false,
+        directoryPath: "",
+        indexedFiles: seedIndexedFiles,
+        indexing: false as boolean,
+        error: null as string | null,
       },
-    })),
+      webEnabled: false,
 
-  sendUserMessage: (text, imageDataUrl) => {
+      createSession: () => {
+        const session: ChatSession = {
+          id: uid("s"),
+          title: "New session",
+          createdAtIso: nowIso(),
+        };
+        set((state) => ({
+          sessions: [session, ...state.sessions],
+          activeSessionId: session.id,
+        }));
+      },
+
+      setActiveSessionId: (id) => set({ activeSessionId: id }),
+      setMode: (mode) => set({ mode }),
+      setSelectedModelId: (modelId) => set({ selectedModelId: modelId }),
+
+      toggleRag: () =>
+        set((state) => ({ rag: { ...state.rag, enabled: !state.rag.enabled } })),
+
+      toggleWeb: () => set((state) => ({ webEnabled: !state.webEnabled })),
+
+      setRagDirectoryPath: (path) =>
+        set((state) => ({ rag: { ...state.rag, directoryPath: path } })),
+
+      indexRagDirectory: async () => {
+        const directoryPath = get().rag.directoryPath.trim();
+        if (!directoryPath) return;
+
+        set((state) => ({
+          rag: {
+            ...state.rag,
+            indexing: true,
+            error: null,
+          },
+        }));
+
+        try {
+          const res = await fetch("/api/rag/index/", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ directoryPath }),
+          });
+
+          const payload = await res.json().catch(() => null);
+          if (!res.ok) {
+            const msg =
+              (payload && typeof payload.error === "string" && payload.error) ||
+              `Index failed (${res.status})`;
+            throw new Error(msg);
+          }
+
+          const files = Array.isArray(payload?.files) ? payload.files : [];
+          const normalizedPath =
+            payload && typeof payload.directoryPath === "string" ? payload.directoryPath : directoryPath;
+
+          set((state) => ({
+            rag: {
+              ...state.rag,
+              directoryPath: normalizedPath,
+              indexedFiles: files,
+              indexing: false,
+              error: null,
+            },
+          }));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Index failed";
+          set((state) => ({
+            rag: {
+              ...state.rag,
+              indexing: false,
+              error: message,
+            },
+          }));
+        }
+      },
+
+      sendCameraMotionToCouncil: async (visionSummary, imageDataUrl) => {
+        const summary = (visionSummary || "").trim();
+        const hasImage = Boolean(imageDataUrl && imageDataUrl.trim().length);
+        if (!summary && !hasImage) return;
+
+        const { activeSessionId } = get();
+        const priorMessages = get().messages;
+        const targetModels = get().models;
+        const tags = targetModels
+          .map((m) => (m.ollamaModel ?? "").trim())
+          .filter(Boolean);
+        if (tags.length === 0) return;
+
+        const prompt =
+          "Camera motion event.\n\n" +
+          (summary ? `Vision model summary:\n${summary}\n\n` : "") +
+          "Council task: Based on the image and summary, decide what movement/event is happening. " +
+          "Answer in 1-3 sentences.";
+
+        const userMessage: ChatMessage = {
+          id: uid("m"),
+          sessionId: activeSessionId,
+          role: "user",
+          createdAtIso: nowIso(),
+          text: prompt,
+        };
+
+        const responseIdByModelId = new Map<string, string>();
+        const startedAtMsByModelId = new Map<string, number>();
+        const placeholderMessages: ChatMessage[] = [];
+
+        for (const model of targetModels) {
+          const tag = (model.ollamaModel ?? "").trim();
+          if (!tag) continue;
+          const responseId = uid("r");
+          responseIdByModelId.set(model.id, responseId);
+          const startedAtMs = performance.now();
+          startedAtMsByModelId.set(model.id, startedAtMs);
+          placeholderMessages.push({
+            id: responseId,
+            sessionId: activeSessionId,
+            role: "model",
+            modelId: model.id,
+            createdAtIso: nowIso(),
+            text: "",
+            verdict: "unmarked",
+          });
+        }
+
+        const finalResponseId = uid("final");
+        const finalMessage: ChatMessage = {
+          id: finalResponseId,
+          sessionId: activeSessionId,
+          role: "model",
+          modelId: "council_final",
+          createdAtIso: nowIso(),
+          text: "Processing final answer…",
+          verdict: "unmarked",
+        };
+
+        set((state) => ({
+          models: state.models.map((m) => {
+            const startedAtMs = startedAtMsByModelId.get(m.id);
+            if (startedAtMs === undefined) return m;
+            return {
+              ...m,
+              status: "processing",
+              metrics: {
+                tokens: 0,
+                startedAtMs,
+              },
+            };
+          }),
+          messages: [...state.messages, userMessage, ...placeholderMessages, finalMessage],
+        }));
+
+        // Buffered streaming appends to avoid re-rendering on every token.
+        const pendingByMessageId = new Map<string, string>();
+        let rafId: number | null = null;
+
+        const flushPending = () => {
+          rafId = null;
+          if (pendingByMessageId.size === 0) return;
+          const chunksById = new Map(pendingByMessageId);
+          pendingByMessageId.clear();
+          useCouncilStore.setState((s) => ({
+            messages: s.messages.map((m) => {
+              const add = chunksById.get(m.id);
+              if (!add) return m;
+              return { ...m, text: (m.text || "") + add };
+            }),
+          }));
+        };
+
+        const bufferAppend = (messageId: string, chunk: string) => {
+          if (!chunk) return;
+          pendingByMessageId.set(messageId, (pendingByMessageId.get(messageId) || "") + chunk);
+          if (rafId === null) rafId = requestAnimationFrame(flushPending);
+        };
+
+        const history = buildCouncilHistory(priorMessages, activeSessionId);
+
+        try {
+          const startRes = await fetch("/api/council/stream/start/", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              prompt,
+              models: tags,
+              history,
+              image: hasImage ? imageDataUrl : undefined,
+            }),
+          });
+
+          const startPayload = await startRes.json().catch(() => null);
+          if (!startRes.ok || !startPayload?.id) {
+            const details = startPayload?.details || startPayload?.error || `HTTP ${startRes.status}`;
+            throw new Error(details);
+          }
+
+          await new Promise<void>((resolve, reject) => {
+            const es = new EventSource(`/api/council/stream/?id=${encodeURIComponent(startPayload.id)}`);
+
+            const modelIdByTag = new Map<string, string>();
+            for (const m of targetModels) {
+              const tag = (m.ollamaModel ?? "").trim();
+              if (tag) modelIdByTag.set(tag, m.id);
+            }
+
+            let answerEnds = 0;
+            let finalEnded = false;
+
+            const maybeFinish = () => {
+              if (answerEnds >= tags.length && finalEnded) {
+                es.close();
+                resolve();
+              }
+            };
+
+            es.addEventListener("start", (evt) => {
+              try {
+                const data = JSON.parse((evt as MessageEvent).data);
+                if (data?.model === "council_final" && data?.stage === "final") {
+                  useCouncilStore.setState((s) => ({
+                    messages: s.messages.map((m) => (m.id === finalResponseId ? { ...m, text: "" } : m)),
+                  }));
+                }
+              } catch {
+                // ignore
+              }
+            });
+
+            es.addEventListener("token", (evt) => {
+              try {
+                const data = JSON.parse((evt as MessageEvent).data);
+                const stage = data?.stage;
+                const token: string = data?.token || "";
+                if (!token) return;
+
+                if (data?.model === "council_final" && stage === "final") {
+                  bufferAppend(finalResponseId, token);
+                  return;
+                }
+
+                const tag: string = data?.model || "";
+                const modelId = modelIdByTag.get(tag);
+                if (!modelId) return;
+                const responseId = responseIdByModelId.get(modelId);
+                if (!responseId) return;
+
+                bufferAppend(responseId, token);
+
+                useCouncilStore.setState((s) => ({
+                  models: s.models.map((m) =>
+                    m.id === modelId
+                      ? { ...m, metrics: { ...m.metrics, tokens: (m.metrics.tokens ?? 0) + 1 } }
+                      : m
+                  ),
+                }));
+              } catch {
+                // ignore
+              }
+            });
+
+            es.addEventListener("end", (evt) => {
+              try {
+                const data = JSON.parse((evt as MessageEvent).data);
+                const stage = data?.stage;
+                const ok: boolean = Boolean(data?.ok);
+
+                if (data?.model === "council_final" && stage === "final") {
+                  finalEnded = true;
+                  if (!ok) {
+                    useCouncilStore.setState((s) => ({
+                      messages: s.messages.map((m) =>
+                        m.id === finalResponseId && !m.text.trim().length
+                          ? {
+                              ...m,
+                              text:
+                                "Error producing final answer.\n" +
+                                "- Ensure Ollama is running: brew services start ollama\n" +
+                                "\n" +
+                                (data?.error || "Council stream failed"),
+                            }
+                          : m
+                      ),
+                    }));
+                  }
+                  maybeFinish();
+                  return;
+                }
+
+                if (stage === "answer") {
+                  answerEnds += 1;
+
+                  const tag: string = data?.model || "";
+                  const modelId = modelIdByTag.get(tag);
+                  if (modelId) {
+                    const responseId = responseIdByModelId.get(modelId);
+                    if (responseId && !ok) {
+                      useCouncilStore.setState((s) => ({
+                        messages: s.messages.map((m) =>
+                          m.id === responseId && !m.text.trim().length
+                            ? {
+                                ...m,
+                                text:
+                                  "Error talking to local model.\n" +
+                                  "- Ensure Ollama is running: brew services start ollama\n\n" +
+                                  (data?.error || "Model failed"),
+                              }
+                            : m
+                        ),
+                      }));
+                    }
+
+                    useCouncilStore.setState((s) => ({
+                      models: s.models.map((m) =>
+                        m.id === modelId
+                          ? {
+                              ...m,
+                              status: ok ? "completed" : "error",
+                              metrics: {
+                                ...m.metrics,
+                                firstTokenAtMs: data?.metrics?.firstTokenAtMs ?? m.metrics.firstTokenAtMs,
+                                completedAtMs: data?.metrics?.completedAtMs ?? performance.now(),
+                              },
+                            }
+                          : m
+                      ),
+                    }));
+                  }
+
+                  maybeFinish();
+                  return;
+                }
+              } catch {
+                // ignore
+              }
+            });
+
+            es.onerror = () => {
+              es.close();
+              useCouncilStore.setState((s) => ({
+                messages: s.messages.map((m) =>
+                  m.id === finalResponseId
+                    ? {
+                        ...m,
+                        text:
+                          "Streaming connection failed.\n" +
+                          "- Refresh the page and try again\n" +
+                          "- Ensure the backend is running on :8000\n",
+                      }
+                    : m
+                ),
+              }));
+              reject(new Error("Streaming connection failed"));
+            };
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          useCouncilStore.setState((s) => ({
+            messages: s.messages.map((m) =>
+              m.id === finalResponseId
+                ? {
+                    ...m,
+                    text:
+                      "Error producing final answer.\n" +
+                      "- Ensure Ollama is running: brew services start ollama\n\n" +
+                      message,
+                  }
+                : m
+            ),
+          }));
+          throw err;
+        }
+      },
+
+      sendUserMessage: (text, imageDataUrl) => {
     let trimmed = text.trim();
     const hasImage = Boolean(imageDataUrl && imageDataUrl.trim().length);
     if (!trimmed && hasImage) {
@@ -137,12 +488,12 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
     }
     if (!trimmed && !hasImage) return;
 
-    const { activeSessionId, mode, selectedModelId } = get();
+    const { activeSessionId, mode, selectedModelId, webEnabled } = get();
 
     const priorMessages = get().messages;
 
     const targetModels =
-      mode === "council"
+      mode === "council" || mode === "research"
         ? get().models
         : get().models.filter((m) => m.id === selectedModelId);
 
@@ -245,6 +596,12 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
 
       (async () => {
         try {
+          const ragSpec = get().rag.enabled && get().rag.directoryPath.trim()
+            ? { enabled: true, directoryPath: get().rag.directoryPath.trim() }
+            : undefined;
+
+          const webSpec = webEnabled ? { enabled: true } : undefined;
+
           const tags = targetModels
             .map((m) => (m.ollamaModel ?? "").trim())
             .filter(Boolean);
@@ -257,6 +614,8 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
               models: tags,
               history,
               image: hasImage ? imageDataUrl : undefined,
+              rag: ragSpec,
+              web: webSpec,
             }),
           });
 
@@ -469,6 +828,12 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
           }
 
           try {
+            const ragSpec = get().rag.enabled && get().rag.directoryPath.trim()
+              ? { enabled: true, directoryPath: get().rag.directoryPath.trim() }
+              : undefined;
+
+            const webSpec = webEnabled ? { enabled: true } : undefined;
+
             const history = buildSingleModelHistory(
               priorMessages,
               activeSessionId,
@@ -484,6 +849,8 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
                 model: tag,
                 history,
                 image: hasImage ? imageDataUrl : undefined,
+                rag: ragSpec,
+                web: webSpec,
               }),
             });
             const startPayload = await startRes.json().catch(() => null);
@@ -600,23 +967,48 @@ export const useCouncilStore = create<CouncilState>((set, get) => ({
         })
       );
     })();
-  },
+      },
 
-  regenerateLastPrompt: () => {
+      regenerateLastPrompt: () => {
     const { activeSessionId } = get();
     const sessionMessages = get().messages.filter((m) => m.sessionId === activeSessionId);
     const lastUser = [...sessionMessages].reverse().find((m) => m.role === "user");
     if (!lastUser) return;
     get().sendUserMessage(lastUser.text);
-  },
+      },
 
-  markVerdict: (messageId, verdict) =>
-    set((state) => ({
-      messages: state.messages.map((m) =>
-        m.id === messageId ? { ...m, verdict } : m
-      ),
-    })),
-}));
+      markVerdict: (messageId, verdict) =>
+        set((state) => ({
+          messages: state.messages.map((m) =>
+            m.id === messageId ? { ...m, verdict } : m
+          ),
+        })),
+    }),
+    {
+      name: "pakna-council-store",
+      partialize: (state: CouncilState) =>
+        ({
+          rag: {
+            enabled: state.rag.enabled,
+            directoryPath: state.rag.directoryPath,
+            indexedFiles: state.rag.indexedFiles,
+          },
+        }) as any,
+      merge: (persistedState: any, currentState: CouncilState) => {
+        const persistedRag = persistedState?.rag as Partial<RAGState> | undefined;
+        return {
+          ...currentState,
+          rag: {
+            ...currentState.rag,
+            ...(persistedRag ?? {}),
+            indexing: false,
+            error: null,
+          },
+        };
+      },
+    } as any
+  )
+);
 
 function buildMockAnswer(modelName: string, prompt: string): string {
   const header = `${modelName} summary:`;

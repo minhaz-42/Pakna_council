@@ -9,13 +9,36 @@ const modes: Array<{ id: CouncilMode; label: string }> = [
 ];
 
 export function BottomBar() {
-  const { mode, setMode, sendUserMessage, regenerateLastPrompt, models, selectedModelId } = useCouncilStore();
+  const {
+    mode,
+    setMode,
+    sendUserMessage,
+    regenerateLastPrompt,
+    models,
+    selectedModelId,
+    webEnabled,
+    toggleWeb,
+    sessions,
+    activeSessionId,
+    messages,
+    rag,
+  } = useCouncilStore();
   const [text, setText] = useState("");
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const [voiceOn, setVoiceOn] = useState(false);
+  const [actionNote, setActionNote] = useState<string | null>(null);
+  const actionNoteTimerRef = useRef<number | null>(null);
+  const speechRef = useRef<SpeechRecognition | null>(null);
+  const speechBaseTextRef = useRef<string>("");
+  const voiceWantedRef = useRef<boolean>(false);
+
   const VISION_MODEL_TAG = "llava:7b";
-  const VISION_PROMPT = "Describe what is happening in this live camera feed. Focus on changes and motion.";
+  const VISION_PROMPT =
+    "You will receive 5 snapshots captured from a live camera over about 1 second after motion was detected. " +
+    "Compare the snapshots to infer what movement/event triggered the motion. " +
+    "If no meaningful motion is visible across the snapshots, say that clearly.";
 
   const [cameraOn, setCameraOn] = useState(false);
   const [cameraText, setCameraText] = useState("");
@@ -120,19 +143,23 @@ export function BottomBar() {
         const bigCtx = bigCanvas.getContext("2d");
         if (!bigCtx) throw new Error("Canvas not supported");
 
-        const startVisionStream = async (frameDataUrl: string) => {
-          inflightRef.current = true;
-          setCameraStatus("analyzing");
-          setCameraError(null);
+        const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
-          // Start a new stream per motion event.
+        const runVisionDescribeOnce = async (
+          frameDataUrls: string[],
+          timeoutMs: number,
+          timeoutLabel: string
+        ): Promise<string> => {
+          // Clear previous output for the new event.
+          setCameraText("");
+
           const startRes = await fetch("/api/chat/stream/start/", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               prompt: VISION_PROMPT,
               model: VISION_MODEL_TAG,
-              image: frameDataUrl,
+              images: frameDataUrls,
             }),
           });
 
@@ -142,18 +169,37 @@ export function BottomBar() {
             throw new Error(details);
           }
 
-          // Clear previous narration for the new event.
-          setCameraText("");
-
-          await new Promise<void>((resolve, reject) => {
+          return await new Promise<string>((resolve, reject) => {
+            let full = "";
             const es = new EventSource(`/api/chat/stream/?id=${encodeURIComponent(startPayload.id)}`);
             esRef.current = es;
+
+            // Vision models can be slow on cold start and with multiple frames.
+            const timer = window.setTimeout(() => {
+              try {
+                es.close();
+              } catch {
+                // ignore
+              }
+              esRef.current = null;
+              reject(new Error(timeoutLabel));
+            }, timeoutMs);
+
+            const cleanup = () => {
+              window.clearTimeout(timer);
+            };
+
+            es.addEventListener("start", () => {
+              setCameraText("");
+            });
 
             es.addEventListener("token", (evt) => {
               try {
                 const data = JSON.parse((evt as MessageEvent).data);
                 const token: string = data?.token || "";
-                if (token) bufferAppend(token);
+                if (!token) return;
+                full += token;
+                bufferAppend(token);
               } catch {
                 // ignore
               }
@@ -163,14 +209,16 @@ export function BottomBar() {
               try {
                 const data = JSON.parse((evt as MessageEvent).data);
                 const ok = Boolean(data?.ok);
+                cleanup();
                 es.close();
                 esRef.current = null;
                 if (!ok) {
                   reject(new Error(data?.error || "Vision stream failed"));
                   return;
                 }
-                resolve();
+                resolve(full);
               } catch (e) {
+                cleanup();
                 es.close();
                 esRef.current = null;
                 reject(e);
@@ -178,11 +226,51 @@ export function BottomBar() {
             });
 
             es.onerror = () => {
+              cleanup();
               es.close();
               esRef.current = null;
-              reject(new Error("Streaming connection failed"));
+              reject(new Error("Vision streaming connection failed"));
             };
           });
+        };
+
+        const runVisionDescribe = async (frameDataUrls: string[]): Promise<string> => {
+          try {
+            // Primary attempt: burst frames.
+            return await runVisionDescribeOnce(
+              frameDataUrls,
+              90_000,
+              "Timed out waiting for vision description from burst frames (model may be cold-starting)"
+            );
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            const last = frameDataUrls[frameDataUrls.length - 1];
+            if (!last) throw e;
+
+            // Fallback: retry with a single frame (much faster) if the burst timed out.
+            if (msg.toLowerCase().includes("timed out")) {
+              setCameraText("Retrying vision with a single snapshot for speed…\n\n");
+              return await runVisionDescribeOnce(
+                [last],
+                120_000,
+                "Timed out waiting for vision description (even with a single snapshot)"
+              );
+            }
+
+            throw e;
+          }
+        };
+
+        const runCameraPipeline = async (frameDataUrls: string[], councilFrameDataUrl: string) => {
+          inflightRef.current = true;
+          setCameraStatus("analyzing");
+          setCameraError(null);
+
+          const visionText = (await runVisionDescribe(frameDataUrls)).trim();
+          if (!visionText) throw new Error("Vision model returned an empty description");
+
+          // Stream the council decision into the main chat section.
+          await useCouncilStore.getState().sendCameraMotionToCouncil(visionText, councilFrameDataUrl);
         };
 
         tickerRef.current = window.setInterval(async () => {
@@ -218,12 +306,24 @@ export function BottomBar() {
 
             lastTriggerMsRef.current = now;
 
-            // Capture a higher-quality frame for the vision model.
-            bigCtx.drawImage(v, 0, 0, bigW, bigH);
-            const frameDataUrl = bigCanvas.toDataURL("image/jpeg", 0.65);
+            // Capture a short burst of frames (5 over ~1s) for better motion understanding.
+            const captureFrame = () => {
+              bigCtx.drawImage(v, 0, 0, bigW, bigH);
+              return bigCanvas.toDataURL("image/jpeg", 0.65);
+            };
+
+            const frames: string[] = [captureFrame()];
+            for (let i = 1; i < 5; i += 1) {
+              await sleep(250);
+              if (cancelled) break;
+              if (!videoRef.current || videoRef.current.readyState < 2) break;
+              frames.push(captureFrame());
+            }
+
+            const councilFrameDataUrl = frames[frames.length - 1] ?? frames[0];
 
             try {
-              await startVisionStream(frameDataUrl);
+              await runCameraPipeline(frames, councilFrameDataUrl);
               if (!cancelled) setCameraStatus("watching");
             } catch (e) {
               const msg = e instanceof Error ? e.message : String(e);
@@ -231,7 +331,7 @@ export function BottomBar() {
                 setCameraStatus("error");
                 setCameraError(
                   msg +
-                    `\n\nHint: install a vision model in Ollama (example):\n- ollama pull ${VISION_MODEL_TAG}`
+                    `\n\nHint:\n- Ensure Ollama is running (macOS): brew services start ollama\n- Install the vision model: ollama pull ${VISION_MODEL_TAG}`
                 );
               }
             } finally {
@@ -259,10 +359,212 @@ export function BottomBar() {
     [models, selectedModelId]
   );
 
+  const modeLabel = useMemo(() => {
+    if (mode === "custom") return selectedModelName;
+    return "All models";
+  }, [mode, selectedModelName]);
+
   const placeholder = useMemo(
     () => (mode === "council" ? "Ask the council…" : "Ask the model…"),
     [mode]
   );
+
+  const lastUserText = useMemo(() => {
+    const sessionMessages = messages.filter((m) => m.sessionId === activeSessionId);
+    const lastUser = [...sessionMessages].reverse().find((m) => m.role === "user");
+    return (lastUser?.text || "").trim();
+  }, [messages, activeSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (actionNoteTimerRef.current !== null) {
+        window.clearTimeout(actionNoteTimerRef.current);
+        actionNoteTimerRef.current = null;
+      }
+      try {
+        speechRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      voiceWantedRef.current = false;
+      speechRef.current = null;
+    };
+  }, []);
+
+  const showNote = (msg: string) => {
+    setActionNote(msg);
+    if (actionNoteTimerRef.current !== null) {
+      window.clearTimeout(actionNoteTimerRef.current);
+    }
+    actionNoteTimerRef.current = window.setTimeout(() => {
+      actionNoteTimerRef.current = null;
+      setActionNote(null);
+    }, 4500);
+  };
+
+  const toggleVoice = async () => {
+    const SR = (window.SpeechRecognition || window.webkitSpeechRecognition) as
+      | (new () => SpeechRecognition)
+      | undefined;
+
+    if (!SR) {
+      showNote("Voice is not supported in this browser. Try Chrome.");
+      return;
+    }
+
+    // SpeechRecognition is typically restricted to secure contexts.
+    // localhost is treated as secure by browsers.
+    if (!window.isSecureContext) {
+      showNote("Voice requires HTTPS (or localhost). Open the app on http://localhost or https://.");
+      return;
+    }
+
+    if (speechRef.current) {
+      voiceWantedRef.current = false;
+      try {
+        speechRef.current.stop();
+      } catch {
+        // ignore
+      }
+      speechRef.current = null;
+      setVoiceOn(false);
+      showNote("Voice stopped.");
+      return;
+    }
+
+    voiceWantedRef.current = true;
+
+    // Preflight mic permission so failures are explicit.
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        showNote("Microphone API not available in this browser.");
+        voiceWantedRef.current = false;
+        return;
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      for (const track of stream.getTracks()) track.stop();
+    } catch {
+      showNote("Microphone permission denied/blocked. Allow mic access in the browser site settings.");
+      voiceWantedRef.current = false;
+      return;
+    }
+
+    const rec = new SR();
+    rec.continuous = true;
+    rec.interimResults = true;
+    speechBaseTextRef.current = text;
+
+    rec.onresult = (evt: SpeechRecognitionEvent) => {
+      let transcript = "";
+      for (let i = evt.resultIndex; i < evt.results.length; i++) {
+        const res = evt.results[i];
+        const alt = res?.[0];
+        if (!alt?.transcript) continue;
+        transcript += alt.transcript;
+        if (res.isFinal) transcript += " ";
+      }
+
+      const base = speechBaseTextRef.current;
+      const merged = (base + (base && transcript ? " " : "") + transcript).trimStart();
+      setText(merged);
+    };
+
+    rec.onerror = (evt) => {
+      const anyEvt = evt as unknown as { error?: string; message?: string };
+      const code = typeof anyEvt?.error === "string" ? anyEvt.error : "";
+      const fatal = code === "not-allowed" || code === "service-not-allowed" || code === "audio-capture";
+      if (fatal) voiceWantedRef.current = false;
+
+      const msg =
+        code === "not-allowed" || code === "service-not-allowed"
+          ? "Mic permission blocked. Allow microphone access in browser site settings."
+          : code === "audio-capture"
+            ? "No microphone found. Check input device settings."
+            : code === "no-speech"
+              ? "No speech detected — still listening."
+              : code
+                ? `Voice error: ${code}`
+                : "Voice error. Check mic permission.";
+
+      // Avoid spamming on transient no-speech errors.
+      if (code !== "no-speech") showNote(msg);
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    };
+
+    rec.onend = () => {
+      // Chrome can end recognition even when continuous=true.
+      // If the user still wants voice on, restart automatically.
+      if (voiceWantedRef.current) {
+        try {
+          rec.start();
+          return;
+        } catch {
+          // fall through to fully stop
+        }
+      }
+
+      speechRef.current = null;
+      setVoiceOn(false);
+    };
+
+    speechRef.current = rec;
+    setVoiceOn(true);
+    try {
+      rec.start();
+      showNote("Listening… speak now.");
+    } catch {
+      voiceWantedRef.current = false;
+      speechRef.current = null;
+      setVoiceOn(false);
+      showNote("Could not start voice. Check mic permission.");
+    }
+  };
+
+  const toggleWebMode = () => {
+    const next = !webEnabled;
+    toggleWeb();
+    showNote(next ? "Web answers ON (uses DuckDuckGo snippets)." : "Web answers OFF.");
+  };
+
+  const exportActiveSession = () => {
+    const session = sessions.find((s) => s.id === activeSessionId) ?? null;
+    const sessionMessages = messages.filter((m) => m.sessionId === activeSessionId);
+
+    const lines: string[] = [];
+    lines.push("Pakna Council — Export");
+    lines.push(`ExportedAt: ${new Date().toISOString()}`);
+    lines.push(`SessionId: ${session?.id ?? activeSessionId}`);
+    lines.push(`SessionTitle: ${session?.title ?? ""}`);
+    lines.push(`Mode: ${mode}`);
+    lines.push(`SelectedModelId: ${selectedModelId}`);
+    lines.push(`RAG: ${rag.enabled ? "enabled" : "disabled"}`);
+    lines.push(`RAGDirectory: ${rag.directoryPath || ""}`);
+    lines.push("---");
+
+    for (const m of sessionMessages) {
+      const role = m.role === "user" ? "User" : "Model";
+      const tag = m.role === "model" ? `(${m.modelId ?? ""})` : "";
+      const header = `[${m.createdAtIso}] ${role}${tag}`.trim();
+      lines.push(header);
+      lines.push(m.text || "");
+      lines.push("");
+    }
+
+    const blob = new Blob([lines.join("\n")], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `pakna-council-${session?.id ?? activeSessionId}-${Date.now()}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showNote("Exported current session.");
+  };
 
   return (
     <div className="border-t border-council-border bg-council-panel/60 px-5 py-4 backdrop-blur">
@@ -270,7 +572,7 @@ export function BottomBar() {
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-council-border bg-black/20 px-3 py-2 font-mono text-[11px] text-council-muted">
           <div>Module on 8900-8010</div>
           <div className="flex flex-wrap items-center gap-3">
-            <span className="text-council-amber">Check: {selectedModelName} &lt;{new Date().toLocaleTimeString()}&gt;</span>
+            <span className="text-council-amber">Check: {modeLabel} &lt;{new Date().toLocaleTimeString()}&gt;</span>
             <span>Processing results</span>
           </div>
         </div>
@@ -279,15 +581,20 @@ export function BottomBar() {
           <button
             className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
             onClick={() => {
-              // Voice input placeholder
+              toggleVoice();
             }}
           >
-            Voice
+            {voiceOn ? "Listening…" : "Voice"}
           </button>
           <button
-            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
+            className={
+              "rounded-md px-3 py-1 text-xs " +
+              (webEnabled
+                ? "bg-council-blue font-semibold text-white"
+                : "border border-council-border text-council-muted hover:text-council-text")
+            }
             onClick={() => {
-              // Web toggle placeholder
+              toggleWebMode();
             }}
           >
             Web
@@ -365,7 +672,7 @@ export function BottomBar() {
           <button
             className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
             onClick={() => {
-              // Export placeholder
+              exportActiveSession();
             }}
           >
             Export
@@ -379,6 +686,10 @@ export function BottomBar() {
             Clear
           </button>
         </div>
+
+        {actionNote ? (
+          <div className="text-xs text-council-muted">{actionNote}</div>
+        ) : null}
 
         <form
           className="flex items-center gap-2"
@@ -427,7 +738,7 @@ export function BottomBar() {
           <div className="flex flex-col gap-2 rounded-lg border border-council-border bg-black/20 px-3 py-2">
             <div className="flex items-center justify-between gap-3">
               <div className="text-xs text-council-muted">
-                Live camera: {cameraStatus === "watching" ? "Watching for motion" : cameraStatus}
+                Live camera: {cameraStatus === "watching" ? "Watching for motion" : cameraStatus === "analyzing" ? "Motion detected — analyzing snapshot" : cameraStatus}
               </div>
               <div className="text-[11px] font-mono text-council-muted">Model: {VISION_MODEL_TAG}</div>
             </div>
@@ -446,7 +757,13 @@ export function BottomBar() {
                 ) : cameraText.trim().length ? (
                   cameraText
                 ) : (
-                  <span className="text-council-muted">No motion detected yet.</span>
+                  <span className="text-council-muted">
+                    {cameraStatus === "watching"
+                      ? "No motion detected yet."
+                      : cameraStatus === "analyzing"
+                        ? "Generating vision summary from a snapshot, then sending to council (decision appears in chat)…"
+                        : ""}
+                  </span>
                 )}
               </div>
             </div>

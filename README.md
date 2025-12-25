@@ -129,3 +129,7 @@ Open: `http://127.0.0.1:8000/admin/`
 - Streaming not “typing”
 	- If serving via Django at `:8000`, run `npm --prefix frontend run build` and hard refresh (Cmd+Shift+R)
 
+## RAG directory allowlist
+
+Make sure the directory you enter is allowed by the backend (by default it only allows paths under the repo root; see the allowlist logic in `backend/app/views.py`). If you want to index `/path/to/docs` outside the repo, you’ll need to add it to `RAG_ALLOWED_ROOTS` in Django settings.
+

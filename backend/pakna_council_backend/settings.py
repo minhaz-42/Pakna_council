@@ -3,6 +3,16 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# RAG directory allowlist
+# By default, the backend only allows paths under the repo root. Add extra absolute
+# directories here if you want to index documents outside the repo.
+RAG_ALLOWED_ROOTS = [
+    BASE_DIR.parent.resolve(),
+    # Allow indexing documents under the current user's Desktop.
+    # (This covers e.g. "~/Desktop/semester 8/299 project".)
+    (Path.home() / "Desktop").expanduser().resolve(),
+]
+
 SECRET_KEY = "django-insecure-please-change-this-key"
 
 DEBUG = True

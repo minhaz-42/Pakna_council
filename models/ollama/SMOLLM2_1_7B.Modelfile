@@ -1,0 +1,2 @@
+# SmolLM2 1.7B Instruct
+FROM smollm2:1.7b

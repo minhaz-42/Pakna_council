@@ -31,6 +31,10 @@ python manage.py runserver
 - `POST /api/council/` (non-streaming deliberation)
 - `POST /api/council/stream/start/` + `GET /api/council/stream/?id=...` (SSE streaming)
 
+## RAG directory allowlist
+
+Make sure the directory you enter is allowed by the backend (by default it only allows paths under the repo root; see the allowlist logic in `app/views.py`). If you want to index `/path/to/docs` outside the repo, you’ll need to add it to `RAG_ALLOWED_ROOTS` in Django settings.
+
 ## Ollama
 
 The backend expects Ollama at `http://127.0.0.1:11434`.

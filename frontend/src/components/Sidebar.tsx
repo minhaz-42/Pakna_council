@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useCouncilStore } from "../store/councilStore";
 
 export function Sidebar() {
@@ -13,8 +13,18 @@ export function Sidebar() {
     rag,
     toggleRag,
     setRagDirectoryPath,
-    addIndexedFile,
+    indexRagDirectory,
   } = useCouncilStore();
+
+  const didAutoIndex = useRef(false);
+
+  useEffect(() => {
+    if (didAutoIndex.current) return;
+    if (!rag.enabled) return;
+    if (!rag.directoryPath.trim()) return;
+    didAutoIndex.current = true;
+    void indexRagDirectory();
+  }, [rag.enabled, rag.directoryPath, indexRagDirectory]);
 
   const [collapsed, setCollapsed] = useState(false);
 
@@ -27,7 +37,7 @@ export function Sidebar() {
         (collapsed ? "w-[72px]" : "w-[340px]")
       }
     >
-      <div className="flex h-full flex-col">
+      <div className="flex h-full min-h-0 flex-col">
         <div className="flex items-center justify-between px-4 py-3">
           <div className="text-sm font-semibold tracking-wide">Pakna Council</div>
           <button
@@ -40,7 +50,7 @@ export function Sidebar() {
         </div>
 
         {!collapsed && (
-          <div className="flex flex-1 flex-col gap-4 overflow-auto px-4 pb-4">
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
             <section className="rounded-lg border border-council-border bg-black/20 p-3">
               <div className="mb-2 flex items-center justify-between">
                 <div className="text-xs font-semibold uppercase tracking-widest text-council-muted">
@@ -129,12 +139,17 @@ export function Sidebar() {
                   className="rounded-md border border-council-border px-3 py-2 text-sm hover:bg-white/5"
                   onClick={() => {
                     if (!rag.directoryPath.trim()) return;
-                    addIndexedFile("new_file.txt", 1024);
+                    void indexRagDirectory();
                   }}
+                  disabled={rag.indexing}
                 >
-                  Add
+                  {rag.indexing ? "Indexing…" : "Add"}
                 </button>
               </div>
+
+              {rag.error ? (
+                <div className="mt-2 text-xs text-council-amber">{rag.error}</div>
+              ) : null}
 
               <div className="mt-3">
                 <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">

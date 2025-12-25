@@ -1,17 +1,20 @@
 from pathlib import Path
+import os
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from queue import Queue
 from threading import Thread
 
+from django.conf import settings
 from django.http import FileResponse, Http404, JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.static import serve as static_serve
 
-from .models import CouncilRun, StreamRequest
+from .models import CouncilRun, RagIndex, StreamRequest
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -147,6 +150,340 @@ def _extract_text_and_image_from_body(body: dict) -> tuple[str, str | None]:
             image_data_url = found_image
 
     return prompt, image_data_url if isinstance(image_data_url, str) else None
+
+
+def _extract_rag_spec(body: object) -> dict | None:
+    """Accepts either {rag:{enabled,directoryPath}} or legacy {ragEnabled, ragDirectoryPath}."""
+    if not isinstance(body, dict):
+        return None
+
+    rag = body.get("rag")
+    if isinstance(rag, dict):
+        enabled = bool(rag.get("enabled"))
+        directory_path = rag.get("directoryPath")
+        if enabled and isinstance(directory_path, str) and directory_path.strip():
+            return {"enabled": True, "directoryPath": directory_path.strip()}
+        return None
+
+    enabled = bool(body.get("ragEnabled"))
+    directory_path = body.get("ragDirectoryPath")
+    if enabled and isinstance(directory_path, str) and directory_path.strip():
+        return {"enabled": True, "directoryPath": directory_path.strip()}
+    return None
+
+
+def _extract_web_spec(body: object) -> dict | None:
+    """Accepts either {web:true} or {web:{enabled:true}}."""
+    if not isinstance(body, dict):
+        return None
+
+    web = body.get("web")
+    if web is True:
+        return {"enabled": True}
+    if isinstance(web, dict) and bool(web.get("enabled")) is True:
+        return {"enabled": True}
+    return None
+
+
+def _rag_allowed_roots() -> list[Path]:
+    default_allowed_root = Path(settings.BASE_DIR).resolve().parent
+    allowed_roots = getattr(settings, "RAG_ALLOWED_ROOTS", [default_allowed_root])
+    roots: list[Path] = []
+    for p in allowed_roots:
+        try:
+            roots.append(Path(p).expanduser().resolve())
+        except Exception:
+            continue
+    return roots or [default_allowed_root]
+
+
+def _resolve_rag_directory(directory_path: str) -> Path:
+    incoming = Path(directory_path.strip()).expanduser()
+    roots = _rag_allowed_roots()
+    default_root = roots[0]
+
+    resolved_dir = (default_root / incoming).resolve() if not incoming.is_absolute() else incoming.resolve()
+
+    if not resolved_dir.exists() or not resolved_dir.is_dir():
+        raise FileNotFoundError(f"Directory not found: {resolved_dir}")
+
+    if not any(resolved_dir == root or resolved_dir.is_relative_to(root) for root in roots):
+        raise PermissionError("Directory is not allowed")
+
+    return resolved_dir
+
+
+def _scan_directory_files(resolved_dir: Path, max_files: int = 1000) -> tuple[list[dict], bool]:
+    ignore_dir_names = {
+        ".git",
+        "node_modules",
+        "dist",
+        "build",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+
+    files: list[dict] = []
+    truncated = False
+
+    for root, dirs, filenames in os.walk(resolved_dir):
+        dirs[:] = [d for d in dirs if d not in ignore_dir_names and not d.startswith(".")]
+
+        for filename in filenames:
+            if filename.startswith("."):
+                continue
+            file_path = Path(root) / filename
+            if not file_path.is_file():
+                continue
+            try:
+                size = file_path.stat().st_size
+            except Exception:
+                continue
+
+            try:
+                rel_name = str(file_path.relative_to(resolved_dir))
+            except Exception:
+                rel_name = file_path.name
+
+            files.append({"name": rel_name, "sizeBytes": size})
+            if len(files) >= max_files:
+                truncated = True
+                break
+        if truncated:
+            break
+
+    files.sort(key=lambda f: f.get("name") or "")
+    return files, truncated
+
+
+def _attach_rag_context(prompt: str, rag_context: str) -> str:
+    if not rag_context.strip():
+        return prompt
+    return (
+        prompt
+        + "\n\n"
+        + "RAG_CONTEXT (use if relevant; ignore if not):\n"
+        + rag_context.strip()
+        + "\n"
+    )
+
+
+def _attach_web_context(prompt: str, web_context: str) -> str:
+    if not web_context.strip():
+        return prompt
+    return (
+        prompt
+        + "\n\n"
+        + "WEB_CONTEXT (from DuckDuckGo Instant Answer; may be incomplete):\n"
+        + web_context.strip()
+        + "\n"
+    )
+
+
+def _flatten_ddg_related(related: object, out: list[dict], limit: int = 8) -> None:
+    if len(out) >= limit:
+        return
+    if isinstance(related, list):
+        for item in related:
+            if len(out) >= limit:
+                return
+            _flatten_ddg_related(item, out, limit=limit)
+        return
+
+    if not isinstance(related, dict):
+        return
+
+    # Some nodes are groups: {Name, Topics:[...]}
+    topics = related.get("Topics")
+    if isinstance(topics, list) and topics:
+        _flatten_ddg_related(topics, out, limit=limit)
+        return
+
+    text = related.get("Text")
+    url = related.get("FirstURL")
+    if isinstance(text, str) and text.strip() and isinstance(url, str) and url.strip():
+        out.append({"text": text.strip(), "url": url.strip()})
+
+
+def _build_web_context_from_query(query: str, max_chars: int = 5000) -> str:
+    q = (query or "").strip()
+    if not q:
+        return ""
+
+    params = {
+        "q": q,
+        "format": "json",
+        "no_html": "1",
+        "no_redirect": "1",
+        "skip_disambig": "1",
+        "t": "pakna-council",
+    }
+    url = "https://api.duckduckgo.com/?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "PaknaCouncil/0.1 (+local dev)",
+        },
+        method="GET",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        return ""
+
+    parts: list[str] = []
+    parts.append(f"Query: {q}")
+
+    abstract = data.get("AbstractText")
+    if isinstance(abstract, str) and abstract.strip():
+        parts.append("\nAbstract:\n" + abstract.strip())
+
+    answer = data.get("Answer")
+    if isinstance(answer, str) and answer.strip():
+        parts.append("\nAnswer:\n" + answer.strip())
+
+    related_topics: list[dict] = []
+    _flatten_ddg_related(data.get("RelatedTopics"), related_topics, limit=8)
+    if related_topics:
+        lines: list[str] = ["\nRelated topics:"]
+        for i, item in enumerate(related_topics, start=1):
+            text = item.get("text")
+            url2 = item.get("url")
+            if not isinstance(text, str) or not isinstance(url2, str):
+                continue
+            lines.append(f"{i}. {text}\n   {url2}")
+        parts.append("\n".join(lines))
+
+    out = "\n".join(parts).strip()
+    return out[:max_chars].strip()
+
+
+def _score_web_context(ctx: str) -> int:
+    # Prefer contexts that contain actual content beyond just the Query line.
+    s = (ctx or "").strip()
+    if not s:
+        return 0
+    # Heuristic: count non-empty lines excluding the first Query line.
+    lines = [ln.strip() for ln in s.splitlines()]
+    non_empty = [ln for ln in lines if ln]
+    if not non_empty:
+        return 0
+    # If it's only "Query: ..." it's basically useless.
+    if len(non_empty) == 1 and non_empty[0].lower().startswith("query:"):
+        return 1
+    return len(s)
+
+
+def _maybe_build_web_context(body: object, fallback_query: str) -> str:
+    spec = _extract_web_spec(body)
+    if not spec or not bool(spec.get("enabled")):
+        return ""
+
+    base = (fallback_query or "").strip()
+    queries: list[str] = []
+    if base:
+        queries.append(base)
+
+    low = base.lower()
+    # Currency/exchange-rate queries tend to work better in DDG when phrased like "1 USD to BDT".
+    if any(k in low for k in ["usd", "dollar", "exchange rate", "rate"]) and any(
+        k in low for k in ["bdt", "taka", "bangladesh"]
+    ):
+        queries.extend(
+            [
+                "1 USD to BDT",
+                "USD to BDT",
+                "USD BDT exchange rate",
+                "dollar rate in Bangladesh",
+            ]
+        )
+
+    best = ""
+    best_score = 0
+    for q in queries:
+        ctx = _build_web_context_from_query(q)
+        score = _score_web_context(ctx)
+        if score > best_score:
+            best = ctx
+            best_score = score
+        # Good enough: stop early once we have substantial context.
+        if best_score >= 1200:
+            break
+
+    return best
+
+
+def _build_rag_context_from_dir(resolved_dir: Path, max_chars: int = 6000) -> str:
+    """Read a few small text-like files and return a truncated context block."""
+
+    allowed_exts = {".txt", ".md", ".csv", ".json"}
+    max_file_bytes = 200_000
+    files, _ = _scan_directory_files(resolved_dir, max_files=200)
+
+    out_parts: list[str] = []
+    used = 0
+
+    for f in files:
+        name = f.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        p = (resolved_dir / name).resolve()
+        if p.suffix.lower() not in allowed_exts:
+            continue
+
+        try:
+            raw = p.read_bytes()
+        except Exception:
+            continue
+
+        if len(raw) > max_file_bytes:
+            raw = raw[:max_file_bytes]
+
+        try:
+            text = raw.decode("utf-8", errors="replace")
+        except Exception:
+            continue
+
+        text = text.strip()
+        if not text:
+            continue
+
+        block = f"FILE: {name}\n{text}\n"
+        if used + len(block) > max_chars:
+            remaining = max_chars - used
+            if remaining > 200:
+                out_parts.append(block[:remaining])
+                used += min(len(block), remaining)
+            break
+
+        out_parts.append(block)
+        used += len(block)
+        if used >= max_chars:
+            break
+
+    return "\n---\n".join(out_parts).strip()
+
+
+def _maybe_build_rag_context(body: object) -> str:
+    spec = _extract_rag_spec(body)
+    if not spec:
+        return ""
+    directory_path = spec.get("directoryPath")
+    if not isinstance(directory_path, str) or not directory_path.strip():
+        return ""
+    try:
+        resolved_dir = _resolve_rag_directory(directory_path)
+    except Exception:
+        return ""
+    return _build_rag_context_from_dir(resolved_dir)
 
 
 def _ollama_generate_safe(
@@ -379,6 +716,14 @@ def chat(request):
 
     prompt_with_context = _build_contextual_prompt(prompt, history)
 
+    web_ctx = _maybe_build_web_context(body, fallback_query=prompt)
+    if web_ctx:
+        prompt_with_context = _attach_web_context(prompt_with_context, web_ctx)
+
+    rag_ctx = _maybe_build_rag_context(body)
+    if rag_ctx:
+        prompt_with_context = _attach_rag_context(prompt_with_context, rag_ctx)
+
     images_b64: list[str] = []
     if image_data_url:
         b64 = _parse_image_data_url(image_data_url)
@@ -442,6 +787,15 @@ def chat_stream_start(request):
         return JsonResponse({"error": "Invalid JSON"}, status=400)
 
     prompt, image_data_url = _extract_text_and_image_from_body(body)
+    images_raw = body.get("images")
+    images_data_urls: list[str] = []
+    if isinstance(images_raw, str):
+        images_data_urls = [images_raw.strip()] if images_raw.strip() else []
+    elif isinstance(images_raw, list):
+        images_data_urls = [s.strip() for s in images_raw if isinstance(s, str) and s.strip()]
+
+    if image_data_url and not images_data_urls:
+        images_data_urls = [image_data_url]
     history = body.get("history")
     model = body.get("model")
     models = body.get("models")
@@ -449,13 +803,16 @@ def chat_stream_start(request):
         model = models[0]
     model = (model or "").strip() if isinstance(model, str) else ""
 
-    if not prompt and not image_data_url:
+    if not prompt and not image_data_url and not images_data_urls:
         return JsonResponse({"error": "prompt is required (or include an image)"}, status=400)
     if not model:
         return JsonResponse({"error": "model is required"}, status=400)
 
-    if image_data_url and not _is_vision_model(model):
+    if (image_data_url or images_data_urls) and not _is_vision_model(model):
         return JsonResponse({"error": "Model is not vision-capable"}, status=400)
+
+    rag = _extract_rag_spec(body)
+    web = _extract_web_spec(body)
 
     stream = StreamRequest.objects.create(
         kind=StreamRequest.Kind.CHAT,
@@ -464,6 +821,9 @@ def chat_stream_start(request):
             "history": history,
             "model": model,
             "image": image_data_url,
+            "images": images_data_urls,
+            "rag": rag,
+            "web": web,
         },
     )
     return JsonResponse({"id": str(stream.id)})
@@ -485,17 +845,37 @@ def chat_stream(request):
     prompt = (payload.get("prompt") or "").strip()
     history = payload.get("history")
     image_data_url = payload.get("image")
-
-    prompt_with_context = _build_contextual_prompt(prompt, history)
-    images_b64 = []
-    if image_data_url:
-        b64 = _parse_image_data_url(image_data_url)
-        if b64:
-            images_b64 = [b64]
+    images_data_urls = payload.get("images")
+    rag = payload.get("rag")
+    web = payload.get("web")
 
     def gen():
         started_at_ms = time.perf_counter() * 1000.0
         yield _sse("start", {"model": model})
+
+        prompt_with_context = _build_contextual_prompt(prompt, history)
+
+        web_ctx = _maybe_build_web_context(
+            {"web": web} if isinstance(web, dict) else {"web": bool(web)},
+            fallback_query=prompt,
+        )
+        if web_ctx:
+            prompt_with_context = _attach_web_context(prompt_with_context, web_ctx)
+
+        rag_ctx = _maybe_build_rag_context({"rag": rag} if isinstance(rag, dict) else {})
+        if rag_ctx:
+            prompt_with_context = _attach_rag_context(prompt_with_context, rag_ctx)
+
+        images_b64: list[str] = []
+        if isinstance(images_data_urls, list) and images_data_urls:
+            for data_url in images_data_urls:
+                b64 = _parse_image_data_url(data_url)
+                if b64:
+                    images_b64.append(b64)
+        elif image_data_url:
+            b64 = _parse_image_data_url(image_data_url)
+            if b64:
+                images_b64 = [b64]
 
         full_text = ""
         first_token_at_ms: float | None = None
@@ -512,7 +892,12 @@ def chat_stream(request):
                 )
                 return
 
-            for obj in _ollama_stream(model=model, prompt=prompt_with_context, options=None, images_b64=images_b64):
+            for obj in _ollama_stream(
+                model=model,
+                prompt=prompt_with_context,
+                options=None,
+                images_b64=images_b64,
+            ):
                 if obj.get("done") is True:
                     last_done_obj = obj
                     break
@@ -598,6 +983,9 @@ def council_stream_start(request):
         final={},
     )
 
+    rag = _extract_rag_spec(body)
+    web = _extract_web_spec(body)
+
     stream = StreamRequest.objects.create(
         kind=StreamRequest.Kind.COUNCIL,
         payload={
@@ -606,6 +994,8 @@ def council_stream_start(request):
             "models": models,
             "image": image_data_url,
             "councilRunId": str(council_run.id),
+            "rag": rag,
+            "web": web,
         },
     )
 
@@ -632,11 +1022,25 @@ def council_stream(request):
     models = payload.get("models")
     image_data_url = payload.get("image")
     council_run_id = payload.get("councilRunId")
+    rag = payload.get("rag")
+    web = payload.get("web")
 
     if not isinstance(models, list) or not models:
         return JsonResponse({"error": "invalid stream payload"}, status=400)
 
-    prompt_with_context = _build_contextual_prompt(prompt, history)
+    # Apply prompt augmentation once at start (web + rag).
+    prompt_for_deliberation = prompt
+    web_ctx = _maybe_build_web_context(
+        {"web": web} if isinstance(web, dict) else {"web": bool(web)},
+        fallback_query=prompt,
+    )
+    if web_ctx:
+        prompt_for_deliberation = _attach_web_context(prompt_for_deliberation, web_ctx)
+
+    rag_ctx = _maybe_build_rag_context({"rag": rag} if isinstance(rag, dict) else {})
+    if rag_ctx:
+        prompt_for_deliberation = _attach_rag_context(prompt_for_deliberation, rag_ctx)
+    prompt_with_context = _build_contextual_prompt(prompt_for_deliberation, history)
     images_b64: list[str] = []
     if image_data_url:
         b64 = _parse_image_data_url(image_data_url)
@@ -756,7 +1160,7 @@ def council_stream(request):
             critiques_by_reviewer: dict[str, dict] = {}
 
             def _critique_task(reviewer: str) -> dict:
-                critique_prompt = _build_critique_prompt(reviewer, prompt, ok_answers, history)
+                critique_prompt = _build_critique_prompt(reviewer, prompt_for_deliberation, ok_answers, history)
                 out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": 256})
                 if out.get("ok") is not True:
                     return {
@@ -831,7 +1235,7 @@ def council_stream(request):
                 best_model = max(votes.items(), key=lambda kv: kv[1])[0]
 
             # Stream final synthesis
-            final_prompt = _build_final_prompt(prompt, best_model, ok_answers, ok_critiques, history)
+            final_prompt = _build_final_prompt(prompt_for_deliberation, best_model, ok_answers, ok_critiques, history)
             yield _sse("start", {"model": "council_final", "stage": "final", "bestModel": best_model})
 
             full_final = ""
@@ -926,7 +1330,15 @@ def council(request):
     if not models:
         return JsonResponse({"error": "models is required"}, status=400)
 
-    prompt_with_context = _build_contextual_prompt(prompt, history)
+    prompt_for_deliberation = prompt
+    web_ctx = _maybe_build_web_context(body, fallback_query=prompt)
+    if web_ctx:
+        prompt_for_deliberation = _attach_web_context(prompt_for_deliberation, web_ctx)
+
+    rag_ctx = _maybe_build_rag_context(body)
+    if rag_ctx:
+        prompt_for_deliberation = _attach_rag_context(prompt_for_deliberation, rag_ctx)
+    prompt_with_context = _build_contextual_prompt(prompt_for_deliberation, history)
 
     images_b64: list[str] = []
     if image_data_url:
@@ -999,7 +1411,7 @@ def council(request):
     critiques_by_reviewer: dict[str, dict] = {}
 
     def _critique_task(reviewer: str) -> dict:
-        critique_prompt = _build_critique_prompt(reviewer, prompt, ok_answers, history)
+        critique_prompt = _build_critique_prompt(reviewer, prompt_for_deliberation, ok_answers, history)
         out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": 256})
         if out.get("ok") is not True:
             return {
@@ -1068,7 +1480,7 @@ def council(request):
     best_model = max(votes.items(), key=lambda kv: kv[1])[0]
 
     # 3) Final answer: winner model synthesizes improvements
-    final_prompt = _build_final_prompt(prompt, best_model, ok_answers, ok_critiques, history)
+    final_prompt = _build_final_prompt(prompt_for_deliberation, best_model, ok_answers, ok_critiques, history)
     final_out = _ollama_generate_safe(best_model, final_prompt, {"num_predict": 384})
     if final_out.get("ok") is True:
         final = {
@@ -1127,6 +1539,56 @@ def pillars(request):
             ]
         }
     )
+
+
+@csrf_exempt
+def rag_index(request):
+    """POST /api/rag/index/ -> lists files in a local directory for the RAG panel.
+
+    Note: this does NOT do embeddings or retrieval yet; it only indexes (lists) files.
+    """
+
+    if request.method != "POST":
+        return JsonResponse({"ok": False, "error": "Method not allowed"}, status=405)
+
+    try:
+        raw = (request.body or b"").decode("utf-8")
+        body = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return JsonResponse({"ok": False, "error": "Invalid JSON body"}, status=400)
+
+    directory_path = body.get("directoryPath")
+    if not isinstance(directory_path, str) or not directory_path.strip():
+        return JsonResponse({"ok": False, "error": "directoryPath is required"}, status=400)
+
+    try:
+        resolved_dir = _resolve_rag_directory(directory_path)
+    except FileNotFoundError as exc:
+        return JsonResponse({"ok": False, "error": "Directory not found", "details": str(exc)}, status=404)
+    except PermissionError:
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": "Directory is not allowed",
+                "allowedRoots": [str(r) for r in _rag_allowed_roots()],
+            },
+            status=403,
+        )
+    except Exception as exc:
+        return JsonResponse({"ok": False, "error": "Invalid directory", "details": str(exc)}, status=400)
+
+    files, truncated = _scan_directory_files(resolved_dir, max_files=1000)
+
+    # Persist index (best-effort)
+    try:
+        RagIndex.objects.update_or_create(
+            directory_path=str(resolved_dir),
+            defaults={"files": files, "truncated": truncated},
+        )
+    except Exception:
+        pass
+
+    return JsonResponse({"ok": True, "directoryPath": str(resolved_dir), "files": files, "truncated": truncated})
 
 
 def spa_index(request):

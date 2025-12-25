@@ -82,3 +82,19 @@ class StreamRequest(models.Model):
     kind = models.CharField(max_length=20, choices=Kind.choices)
     payload = models.JSONField(default=dict, blank=True)
 
+
+class RagIndex(models.Model):
+    """Persists RAG directory indexing results.
+
+    This records which files exist in a directory at a point in time.
+    (Embeddings/retrieval are not implemented yet; this supports the UI + auditing.)
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    directory_path = models.TextField(unique=True)
+    files = models.JSONField(default=list, blank=True)  # list[{name,sizeBytes}]
+    truncated = models.BooleanField(default=False)
+

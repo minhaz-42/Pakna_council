@@ -1,0 +1,2 @@
+# TinyLlama 1.1B Instruct
+FROM tinyllama:1.1b

@@ -1,0 +1,2 @@
+# Qwen2.5 1.5B Instruct
+FROM qwen2.5:1.5b

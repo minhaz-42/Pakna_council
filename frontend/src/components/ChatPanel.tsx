@@ -40,7 +40,7 @@ export function ChatPanel() {
   }, [sessionMessages]);
 
   return (
-    <section className="flex h-full flex-col">
+    <section className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center justify-between border-b border-council-border px-5 py-4">
         <div>
           <div className="text-lg font-semibold">Pakna Council</div>
