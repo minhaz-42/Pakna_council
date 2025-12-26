@@ -19,6 +19,12 @@ function uid(prefix: string): string {
   return `${prefix}-${Math.random().toString(16).slice(2)}-${Date.now()}`;
 }
 
+function isUuidLike(id: string): boolean {
+  const s = (id || "").trim();
+  // Simple UUID v4-ish matcher; good enough for routing.
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+}
+
 type HistoryItem = { role: "user" | "model"; text: string; model?: string };
 
 function buildCouncilHistory(
@@ -80,6 +86,9 @@ type CouncilState = {
   rag: RAGState;
   webEnabled: boolean;
 
+  loadSessionsFromDb: () => Promise<void>;
+  loadMessagesFromDb: (sessionId?: string) => Promise<void>;
+
   createSession: () => void;
   setActiveSessionId: (id: string) => void;
   setMode: (mode: CouncilMode) => void;
@@ -125,19 +134,135 @@ export const useCouncilStore = create<CouncilState>()(
       },
       webEnabled: false,
 
-      createSession: () => {
-        const session: ChatSession = {
-          id: uid("s"),
-          title: "New session",
-          createdAtIso: nowIso(),
-        };
-        set((state) => ({
-          sessions: [session, ...state.sessions],
-          activeSessionId: session.id,
-        }));
+      loadSessionsFromDb: async () => {
+        try {
+          const res = await fetch("/api/db/sessions/");
+          const payload = await res.json().catch(() => null);
+          if (!res.ok) return;
+          const sessions = Array.isArray(payload?.sessions) ? payload.sessions : [];
+          const normalized: ChatSession[] = sessions
+            .map((s: any) => ({
+              id: typeof s?.id === "string" ? s.id : uid("s"),
+              dbId: typeof s?.id === "string" ? s.id : undefined,
+              title: typeof s?.title === "string" ? s.title : "Council session",
+              createdAtIso:
+                typeof s?.createdAtIso === "string" && s.createdAtIso
+                  ? s.createdAtIso
+                  : nowIso(),
+            }))
+            .filter((s: ChatSession) => Boolean((s.id || "").trim()));
+
+          if (normalized.length === 0) {
+            // Create a default DB session so subsequent messages always have DB timestamps.
+            const createRes = await fetch("/api/db/sessions/", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: "Council session" }),
+            });
+            const createPayload = await createRes.json().catch(() => null);
+            const session = createPayload?.session;
+            if (createRes.ok && session?.id) {
+              const s: ChatSession = {
+                id: String(session.id),
+                dbId: String(session.id),
+                title: typeof session?.title === "string" ? session.title : "Council session",
+                createdAtIso: typeof session?.createdAtIso === "string" ? session.createdAtIso : nowIso(),
+              };
+              set({ sessions: [s], activeSessionId: s.id });
+              await get().loadMessagesFromDb(s.id);
+            }
+            return;
+          }
+
+          const active = get().activeSessionId;
+          const nextActive = normalized.some((s) => s.id === active) ? active : normalized[0].id;
+          set({ sessions: normalized, activeSessionId: nextActive });
+          await get().loadMessagesFromDb(nextActive);
+        } catch {
+          // ignore (fallback to local persisted sessions)
+        }
       },
 
-      setActiveSessionId: (id) => set({ activeSessionId: id }),
+      loadMessagesFromDb: async (sessionId) => {
+        const sid = (sessionId || get().activeSessionId || "").trim();
+        if (!isUuidLike(sid)) return;
+        const ct = get().councilType;
+        try {
+          const res = await fetch(`/api/db/sessions/${encodeURIComponent(sid)}/messages/?councilType=${encodeURIComponent(ct)}`);
+          const payload = await res.json().catch(() => null);
+          if (!res.ok) return;
+          const msgs = Array.isArray(payload?.messages) ? payload.messages : [];
+          const normalized: ChatMessage[] = msgs
+            .map((m: any) => {
+              const dbId = typeof m?.id === "string" ? m.id : "";
+              const createdAtIso = typeof m?.createdAtIso === "string" ? m.createdAtIso : nowIso();
+              const councilType = typeof m?.councilType === "string" ? m.councilType : ct;
+              return {
+                id: dbId ? `db-${dbId}` : uid("m"),
+                dbId: dbId || undefined,
+                sessionId: sid,
+                councilType,
+                role: m?.role === "user" ? "user" : "model",
+                modelId: typeof m?.modelId === "string" && m.modelId ? m.modelId : undefined,
+                createdAtIso,
+                text: typeof m?.text === "string" ? m.text : "",
+                verdict: typeof m?.verdict === "string" ? (m.verdict as any) : undefined,
+              } as ChatMessage;
+            })
+            .filter((m: ChatMessage) => Boolean((m.createdAtIso || "").trim()));
+
+          set((state) => ({
+            messages: [
+              ...state.messages.filter(
+                (m) => !(m.sessionId === sid && (m.councilType ?? "general") === ct)
+              ),
+              ...normalized,
+            ],
+          }));
+        } catch {
+          // ignore
+        }
+      },
+
+      createSession: () => {
+        void (async () => {
+          try {
+            const res = await fetch("/api/db/sessions/", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: "New session" }),
+            });
+            const payload = await res.json().catch(() => null);
+            const s = payload?.session;
+            if (res.ok && s?.id) {
+              const session: ChatSession = {
+                id: String(s.id),
+                dbId: String(s.id),
+                title: typeof s?.title === "string" ? s.title : "New session",
+                createdAtIso: typeof s?.createdAtIso === "string" ? s.createdAtIso : nowIso(),
+              };
+              set((state) => ({ sessions: [session, ...state.sessions], activeSessionId: session.id }));
+              await get().loadMessagesFromDb(session.id);
+              return;
+            }
+          } catch {
+            // ignore
+          }
+
+          // Fallback (local-only)
+          const session: ChatSession = {
+            id: uid("s"),
+            title: "New session",
+            createdAtIso: nowIso(),
+          };
+          set((state) => ({ sessions: [session, ...state.sessions], activeSessionId: session.id }));
+        })();
+      },
+
+      setActiveSessionId: (id) => {
+        set({ activeSessionId: id });
+        void get().loadMessagesFromDb(id);
+      },
       setMode: (mode) => set({ mode }),
 
       setCouncilType: async (councilType) => {
@@ -392,7 +517,14 @@ export const useCouncilStore = create<CouncilState>()(
               useCouncilStore.setState((s) => ({
                 models: s.models.map((m) =>
                   m.id === modelId
-                    ? { ...m, metrics: { ...m.metrics, tokens: (m.metrics.tokens ?? 0) + 1 } }
+                    ? {
+                        ...m,
+                        metrics: {
+                          ...m.metrics,
+                          tokens: (m.metrics.tokens ?? 0) + 1,
+                          firstTokenAtMs: m.metrics.firstTokenAtMs ?? performance.now(),
+                        },
+                      }
                     : m
                 ),
               }));
@@ -452,8 +584,7 @@ export const useCouncilStore = create<CouncilState>()(
                             status: ok ? "completed" : "error",
                             metrics: {
                               ...m.metrics,
-                              firstTokenAtMs: data?.metrics?.firstTokenAtMs ?? m.metrics.firstTokenAtMs,
-                              completedAtMs: data?.metrics?.completedAtMs ?? performance.now(),
+                              completedAtMs: performance.now(),
                             },
                           }
                         : m
@@ -568,6 +699,7 @@ export const useCouncilStore = create<CouncilState>()(
         const userMessage: ChatMessage = {
           id: uid("m"),
           sessionId: activeSessionId,
+          councilType,
           role: "user",
           createdAtIso: nowIso(),
           text: prompt,
@@ -588,6 +720,7 @@ export const useCouncilStore = create<CouncilState>()(
           placeholderMessages.push({
             id: responseId,
             sessionId: activeSessionId,
+            councilType,
             role: "model",
             modelId: model.id,
             createdAtIso: nowIso(),
@@ -600,6 +733,7 @@ export const useCouncilStore = create<CouncilState>()(
         const finalMessage: ChatMessage = {
           id: finalResponseId,
           sessionId: activeSessionId,
+          councilType,
           role: "model",
           modelId: finalModelId,
           createdAtIso: nowIso(),
@@ -654,6 +788,7 @@ export const useCouncilStore = create<CouncilState>()(
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              sessionId: activeSessionId,
               prompt,
               models: tags,
               history,
@@ -675,6 +810,28 @@ export const useCouncilStore = create<CouncilState>()(
             throw new Error(details);
           }
 
+          // Best-effort: stamp DB timestamp/id onto the user message for correct history ordering.
+          try {
+            const userDbId: string = typeof startPayload?.userMessage?.id === "string" ? startPayload.userMessage.id : "";
+            const userCreatedAtIso: string =
+              typeof startPayload?.userMessage?.createdAtIso === "string" ? startPayload.userMessage.createdAtIso : "";
+            if (userDbId || userCreatedAtIso) {
+              useCouncilStore.setState((s) => ({
+                messages: s.messages.map((m) =>
+                  m.id === userMessage.id
+                    ? {
+                        ...m,
+                        ...(userDbId ? { dbId: userDbId } : {}),
+                        ...(userCreatedAtIso ? { createdAtIso: userCreatedAtIso } : {}),
+                      }
+                    : m
+                ),
+              }));
+            }
+          } catch {
+            // ignore
+          }
+
           await new Promise<void>((resolve, reject) => {
             const es = new EventSource(`${streamBase}/stream/?id=${encodeURIComponent(startPayload.id)}`);
 
@@ -694,6 +851,7 @@ export const useCouncilStore = create<CouncilState>()(
               const msg: ChatMessage = {
                 id,
                 sessionId: activeSessionId,
+                councilType,
                 role: "model",
                 modelId: "image_gen",
                 createdAtIso: nowIso(),
@@ -845,7 +1003,14 @@ export const useCouncilStore = create<CouncilState>()(
                 useCouncilStore.setState((s) => ({
                   models: s.models.map((m) =>
                     m.id === modelId
-                      ? { ...m, metrics: { ...m.metrics, tokens: (m.metrics.tokens ?? 0) + 1 } }
+                      ? {
+                          ...m,
+                          metrics: {
+                            ...m.metrics,
+                            tokens: (m.metrics.tokens ?? 0) + 1,
+                            firstTokenAtMs: m.metrics.firstTokenAtMs ?? performance.now(),
+                          },
+                        }
                       : m
                   ),
                 }));
@@ -860,8 +1025,25 @@ export const useCouncilStore = create<CouncilState>()(
                 const stage = data?.stage;
                 const ok: boolean = Boolean(data?.ok);
 
+                const dbMessageId: string = typeof data?.dbMessageId === "string" ? data.dbMessageId : "";
+                const dbCreatedAtIso: string = typeof data?.createdAtIso === "string" ? data.createdAtIso : "";
+
                 if (data?.model === finalModelId && stage === "final") {
                   finalEnded = true;
+
+                  if (dbMessageId || dbCreatedAtIso) {
+                    useCouncilStore.setState((s) => ({
+                      messages: s.messages.map((m) =>
+                        m.id === finalResponseId
+                          ? {
+                              ...m,
+                              ...(dbMessageId ? { dbId: dbMessageId } : {}),
+                              ...(dbCreatedAtIso ? { createdAtIso: dbCreatedAtIso } : {}),
+                            }
+                          : m
+                      ),
+                    }));
+                  }
 
                   if (councilType === "general") {
                     const imageStreamId: string = typeof data?.imageStreamId === "string" ? data.imageStreamId : "";
@@ -900,6 +1082,21 @@ export const useCouncilStore = create<CouncilState>()(
                   const modelId = modelIdByTag.get(tag);
                   if (modelId) {
                     const responseId = responseIdByModelId.get(modelId);
+
+                    if (responseId && (dbMessageId || dbCreatedAtIso)) {
+                      useCouncilStore.setState((s) => ({
+                        messages: s.messages.map((m) =>
+                          m.id === responseId
+                            ? {
+                                ...m,
+                                ...(dbMessageId ? { dbId: dbMessageId } : {}),
+                                ...(dbCreatedAtIso ? { createdAtIso: dbCreatedAtIso } : {}),
+                              }
+                            : m
+                        ),
+                      }));
+                    }
+
                     if (responseId && !ok) {
                       useCouncilStore.setState((s) => ({
                         messages: s.messages.map((m) =>
@@ -924,8 +1121,7 @@ export const useCouncilStore = create<CouncilState>()(
                               status: ok ? "completed" : "error",
                               metrics: {
                                 ...m.metrics,
-                                firstTokenAtMs: data?.metrics?.firstTokenAtMs ?? m.metrics.firstTokenAtMs,
-                                completedAtMs: data?.metrics?.completedAtMs ?? performance.now(),
+                                completedAtMs: performance.now(),
                               },
                             }
                           : m
@@ -1003,6 +1199,7 @@ export const useCouncilStore = create<CouncilState>()(
     const userMessage: ChatMessage = {
       id: uid("m"),
       sessionId: activeSessionId,
+      councilType,
       role: "user",
       createdAtIso: nowIso(),
       text: trimmed,
@@ -1021,6 +1218,7 @@ export const useCouncilStore = create<CouncilState>()(
       placeholderMessages.push({
         id: responseId,
         sessionId: activeSessionId,
+        councilType,
         role: "model",
         modelId: model.id,
         createdAtIso: nowIso(),
@@ -1035,6 +1233,7 @@ export const useCouncilStore = create<CouncilState>()(
         ? {
             id: finalResponseId,
             sessionId: activeSessionId,
+            councilType,
             role: "model",
             modelId: finalModelId,
             createdAtIso: nowIso(),
@@ -1113,6 +1312,7 @@ export const useCouncilStore = create<CouncilState>()(
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              sessionId: activeSessionId,
               prompt: trimmed,
               models: tags,
               history,
@@ -1126,6 +1326,28 @@ export const useCouncilStore = create<CouncilState>()(
           if (!startRes.ok || !startPayload?.id) {
             const details = startPayload?.details || startPayload?.error || `HTTP ${startRes.status}`;
             throw new Error(details);
+          }
+
+          // Stamp DB timestamp/id on the user message (best-effort).
+          try {
+            const userDbId: string = typeof startPayload?.userMessage?.id === "string" ? startPayload.userMessage.id : "";
+            const userCreatedAtIso: string =
+              typeof startPayload?.userMessage?.createdAtIso === "string" ? startPayload.userMessage.createdAtIso : "";
+            if (userDbId || userCreatedAtIso) {
+              useCouncilStore.setState((s) => ({
+                messages: s.messages.map((m) =>
+                  m.id === userMessage.id
+                    ? {
+                        ...m,
+                        ...(userDbId ? { dbId: userDbId } : {}),
+                        ...(userCreatedAtIso ? { createdAtIso: userCreatedAtIso } : {}),
+                      }
+                    : m
+                ),
+              }));
+            }
+          } catch {
+            // ignore
           }
 
           // Clear the "Processing final answer…" placeholder once final stage begins.
@@ -1177,7 +1399,14 @@ export const useCouncilStore = create<CouncilState>()(
               useCouncilStore.setState((s) => ({
                 models: s.models.map((m) =>
                   m.id === modelId
-                    ? { ...m, metrics: { ...m.metrics, tokens: (m.metrics.tokens ?? 0) + 1 } }
+                    ? {
+                        ...m,
+                        metrics: {
+                          ...m.metrics,
+                          tokens: (m.metrics.tokens ?? 0) + 1,
+                          firstTokenAtMs: m.metrics.firstTokenAtMs ?? performance.now(),
+                        },
+                      }
                     : m
                 ),
               }));
@@ -1192,8 +1421,26 @@ export const useCouncilStore = create<CouncilState>()(
               const stage = data?.stage;
               const ok: boolean = Boolean(data?.ok);
 
+              const dbMessageId: string = typeof data?.dbMessageId === "string" ? data.dbMessageId : "";
+              const dbCreatedAtIso: string = typeof data?.createdAtIso === "string" ? data.createdAtIso : "";
+
               if (data?.model === finalModelId && stage === "final") {
                 finalEnded = true;
+
+                if (dbMessageId || dbCreatedAtIso) {
+                  useCouncilStore.setState((s) => ({
+                    messages: s.messages.map((m) =>
+                      m.id === finalResponseId
+                        ? {
+                            ...m,
+                            ...(dbMessageId ? { dbId: dbMessageId } : {}),
+                            ...(dbCreatedAtIso ? { createdAtIso: dbCreatedAtIso } : {}),
+                          }
+                        : m
+                    ),
+                  }));
+                }
+
                 if (!ok) {
                   useCouncilStore.setState((s) => ({
                     messages: s.messages.map((m) =>
@@ -1215,6 +1462,21 @@ export const useCouncilStore = create<CouncilState>()(
                 const modelId = modelIdByTag.get(tag);
                 if (modelId) {
                   const responseId = responseIdByModelId.get(modelId);
+
+                  if (responseId && (dbMessageId || dbCreatedAtIso)) {
+                    useCouncilStore.setState((s) => ({
+                      messages: s.messages.map((m) =>
+                        m.id === responseId
+                          ? {
+                              ...m,
+                              ...(dbMessageId ? { dbId: dbMessageId } : {}),
+                              ...(dbCreatedAtIso ? { createdAtIso: dbCreatedAtIso } : {}),
+                            }
+                          : m
+                      ),
+                    }));
+                  }
+
                   if (responseId && !ok) {
                     useCouncilStore.setState((s) => ({
                       messages: s.messages.map((m) =>
@@ -1239,8 +1501,7 @@ export const useCouncilStore = create<CouncilState>()(
                             status: ok ? "completed" : "error",
                             metrics: {
                               ...m.metrics,
-                              firstTokenAtMs: data?.metrics?.firstTokenAtMs ?? m.metrics.firstTokenAtMs,
-                              completedAtMs: data?.metrics?.completedAtMs ?? performance.now(),
+                              completedAtMs: performance.now(),
                             },
                           }
                         : m
@@ -1379,7 +1640,14 @@ export const useCouncilStore = create<CouncilState>()(
                   useCouncilStore.setState((s) => ({
                     models: s.models.map((m) =>
                       m.id === model.id
-                        ? { ...m, metrics: { ...m.metrics, tokens: (m.metrics.tokens ?? 0) + 1 } }
+                        ? {
+                            ...m,
+                            metrics: {
+                              ...m.metrics,
+                              tokens: (m.metrics.tokens ?? 0) + 1,
+                              firstTokenAtMs: m.metrics.firstTokenAtMs ?? performance.now(),
+                            },
+                          }
                         : m
                     ),
                   }));
@@ -1417,8 +1685,7 @@ export const useCouncilStore = create<CouncilState>()(
                             status: ok ? "completed" : "error",
                             metrics: {
                               ...m.metrics,
-                              firstTokenAtMs: data?.metrics?.firstTokenAtMs ?? m.metrics.firstTokenAtMs,
-                              completedAtMs: data?.metrics?.completedAtMs ?? performance.now(),
+                              completedAtMs: performance.now(),
                             },
                           }
                         : m

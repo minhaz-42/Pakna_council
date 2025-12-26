@@ -7,6 +7,7 @@ export function Sidebar() {
     activeSessionId,
     setActiveSessionId,
     createSession,
+    loadSessionsFromDb,
     models,
     selectedModelId,
     setSelectedModelId,
@@ -18,6 +19,14 @@ export function Sidebar() {
 
   const didAutoIndex = useRef(false);
 
+  const didHydrateDb = useRef(false);
+
+  useEffect(() => {
+    if (didHydrateDb.current) return;
+    didHydrateDb.current = true;
+    void loadSessionsFromDb();
+  }, [loadSessionsFromDb]);
+
   useEffect(() => {
     if (didAutoIndex.current) return;
     if (!rag.enabled) return;
@@ -27,6 +36,8 @@ export function Sidebar() {
   }, [rag.enabled, rag.directoryPath, indexRagDirectory]);
 
   const [collapsed, setCollapsed] = useState(false);
+  const [ragExpanded, setRagExpanded] = useState(false);
+  const [ragFilesExpanded, setRagFilesExpanded] = useState(false);
 
   const indexedFiles = useMemo(() => rag.indexedFiles, [rag.indexedFiles]);
 
@@ -64,7 +75,10 @@ export function Sidebar() {
                 </button>
               </div>
               <div className="flex flex-col gap-1">
-                {sessions.map((s) => {
+                {sessions
+                  .slice()
+                  .sort((a, b) => Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso))
+                  .map((s) => {
                   const active = s.id === activeSessionId;
                   return (
                     <button
@@ -79,7 +93,13 @@ export function Sidebar() {
                     >
                       <span className="truncate">{s.title}</span>
                       <span className="ml-3 shrink-0 font-mono text-[11px] text-council-amber">
-                        {new Date(s.createdAtIso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                        {new Date(s.createdAtIso).toLocaleString([], {
+                          year: "numeric",
+                          month: "short",
+                          day: "2-digit",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
                       </span>
                     </button>
                   );
@@ -127,48 +147,83 @@ export function Sidebar() {
                 </button>
               </div>
 
-              <label className="mb-1 block text-xs text-council-muted">Enter directory path for RAG</label>
-              <div className="flex gap-2">
-                <input
-                  value={rag.directoryPath}
-                  onChange={(e) => setRagDirectoryPath(e.target.value)}
-                  placeholder="/path/to/docs"
-                  className="flex-1 rounded-md border border-council-border bg-black/30 px-2 py-2 text-sm"
-                />
-                <button
-                  className="rounded-md border border-council-border px-3 py-2 text-sm hover:bg-white/5"
-                  onClick={() => {
-                    if (!rag.directoryPath.trim()) return;
-                    void indexRagDirectory();
-                  }}
-                  disabled={rag.indexing}
-                >
-                  {rag.indexing ? "Indexing…" : "Add"}
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setRagExpanded((v) => !v)}
+                className={
+                  "mt-1 flex w-full items-center justify-between rounded-md border border-council-border bg-black/20 px-2 py-2 text-left text-sm " +
+                  (ragExpanded ? "text-council-text" : "text-council-muted hover:text-council-text")
+                }
+                aria-expanded={ragExpanded}
+              >
+                <span className="text-xs font-semibold uppercase tracking-widest">Settings</span>
+                <span className="font-mono text-[11px]">{ragExpanded ? "-" : "+"}</span>
+              </button>
 
-              {rag.error ? (
-                <div className="mt-2 text-xs text-council-amber">{rag.error}</div>
-              ) : null}
-
-              <div className="mt-3">
-                <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
-                  Indexed files
-                </div>
-                <div className="flex flex-col gap-1">
-                  {indexedFiles.map((f) => (
-                    <div
-                      key={f.name}
-                      className="flex items-center justify-between rounded-md border border-council-border bg-black/20 px-2 py-2"
+              {ragExpanded ? (
+                <div className="mt-3">
+                  <label className="mb-1 block text-xs text-council-muted">Enter directory path for RAG</label>
+                  <div className="flex gap-2">
+                    <input
+                      value={rag.directoryPath}
+                      onChange={(e) => setRagDirectoryPath(e.target.value)}
+                      placeholder="/path/to/docs"
+                      className="flex-1 rounded-md border border-council-border bg-black/30 px-2 py-2 text-sm"
+                    />
+                    <button
+                      className="rounded-md border border-council-border px-3 py-2 text-sm hover:bg-white/5"
+                      onClick={() => {
+                        if (!rag.directoryPath.trim()) return;
+                        void indexRagDirectory();
+                      }}
+                      disabled={rag.indexing}
                     >
-                      <span className="truncate text-sm">{f.name}</span>
-                      <span className="ml-3 shrink-0 font-mono text-[11px] text-council-muted">
-                        {f.sizeBytes} bytes
-                      </span>
+                      {rag.indexing ? "Indexing…" : "Add"}
+                    </button>
+                  </div>
+
+                  {rag.error ? (
+                    <div className="mt-2 text-xs text-council-amber">{rag.error}</div>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() => setRagFilesExpanded((v) => !v)}
+                    className={
+                      "mt-3 flex w-full items-center justify-between rounded-md border border-council-border bg-black/20 px-2 py-2 text-left text-sm " +
+                      (ragFilesExpanded ? "text-council-text" : "text-council-muted hover:text-council-text")
+                    }
+                    aria-expanded={ragFilesExpanded}
+                  >
+                    <span className="text-xs font-semibold uppercase tracking-widest">
+                      Indexed files ({indexedFiles.length})
+                    </span>
+                    <span className="font-mono text-[11px]">{ragFilesExpanded ? "-" : "+"}</span>
+                  </button>
+
+                  {ragFilesExpanded ? (
+                    <div className="mt-2 flex flex-col gap-1">
+                      {indexedFiles.length === 0 ? (
+                        <div className="rounded-md border border-council-border bg-black/20 px-2 py-2 text-xs text-council-muted">
+                          No indexed files yet.
+                        </div>
+                      ) : (
+                        indexedFiles.map((f) => (
+                          <div
+                            key={f.name}
+                            className="flex items-center justify-between rounded-md border border-council-border bg-black/20 px-2 py-2"
+                          >
+                            <span className="truncate text-sm">{f.name}</span>
+                            <span className="ml-3 shrink-0 font-mono text-[11px] text-council-muted">
+                              {f.sizeBytes} bytes
+                            </span>
+                          </div>
+                        ))
+                      )}
                     </div>
-                  ))}
+                  ) : null}
                 </div>
-              </div>
+              ) : null}
             </section>
           </div>
         )}

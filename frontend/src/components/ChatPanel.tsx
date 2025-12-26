@@ -4,11 +4,16 @@ import { ModelResponseCard } from "./ModelResponseCard";
 import { ImageMessage } from "./ImageMessage";
 
 export function ChatPanel() {
-  const { activeSessionId, messages, models, markVerdict } = useCouncilStore();
+  const { activeSessionId, messages, models, markVerdict, councilType } = useCouncilStore();
 
   const sessionMessages = useMemo(
-    () => messages.filter((m) => m.sessionId === activeSessionId),
-    [messages, activeSessionId]
+    () =>
+      messages.filter(
+        (m) =>
+          m.sessionId === activeSessionId &&
+          (m.councilType ?? "general") === councilType
+      ),
+    [messages, activeSessionId, councilType]
   );
 
   const rounds = useMemo(() => {

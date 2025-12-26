@@ -26,7 +26,9 @@ export type CouncilModel = {
 
 export type ChatMessage = {
   id: string;
+  dbId?: string;
   sessionId: string;
+  councilType?: CouncilType;
   role: ChatRole;
   modelId?: string;
   createdAtIso: string;
@@ -38,6 +40,7 @@ export type ChatMessage = {
 
 export type ChatSession = {
   id: string;
+  dbId?: string;
   title: string;
   createdAtIso: string;
 };

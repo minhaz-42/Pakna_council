@@ -4,6 +4,8 @@ from . import views
 
 
 urlpatterns = [
+    path("api/db/sessions/", views.db_sessions, name="db-sessions"),
+    path("api/db/sessions/<uuid:session_id>/messages/", views.db_session_messages, name="db-session-messages"),
     path("api/health/", views.health_check, name="health"),
     path("api/pillars/", views.pillars, name="pillars"),
     path("api/rag/index/", views.rag_index, name="rag-index"),

@@ -14,10 +14,11 @@ from threading import Lock, Thread
 
 from django.conf import settings
 from django.http import FileResponse, Http404, JsonResponse, StreamingHttpResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.static import serve as static_serve
 
-from .models import CouncilRun, RagIndex, StreamRequest
+from .models import ChatMessage, ChatSession, CouncilRun, RagIndex, StreamRequest
 from .math_council_config import (
     MATH_COUNCIL_SYSTEM_PROMPT,
     load_math_council_final_model_tag,
@@ -26,6 +27,138 @@ from .math_council_config import (
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+
+
+def _env_int(name: str, default: int, *, min_value: int = 1, max_value: int = 32768) -> int:
+    raw = os.getenv(name)
+    try:
+        val = int(raw) if raw is not None and str(raw).strip() else int(default)
+    except Exception:
+        val = int(default)
+    if val < min_value:
+        return min_value
+    if val > max_value:
+        return max_value
+    return val
+
+
+# Token budgets (Ollama "num_predict")
+#
+# Defaults are intentionally generous to reduce truncation. Adjust via env vars:
+# - PAKNA_NUM_PREDICT (global default)
+# - PAKNA_NUM_PREDICT_ANSWER / _CRITIQUE / _FINAL / _COMPRESS
+DEFAULT_NUM_PREDICT = _env_int("PAKNA_NUM_PREDICT", 4096)
+NUM_PREDICT_ANSWER = _env_int("PAKNA_NUM_PREDICT_ANSWER", DEFAULT_NUM_PREDICT)
+NUM_PREDICT_CRITIQUE = _env_int("PAKNA_NUM_PREDICT_CRITIQUE", DEFAULT_NUM_PREDICT)
+NUM_PREDICT_FINAL = _env_int("PAKNA_NUM_PREDICT_FINAL", DEFAULT_NUM_PREDICT)
+
+# This is used for SD prompt compression and should remain relatively small/fast.
+NUM_PREDICT_COMPRESS = _env_int("PAKNA_NUM_PREDICT_COMPRESS", 256, max_value=2048)
+
+
+def _dt_iso(dt) -> str:
+    try:
+        # Ensure an ISO string with timezone info; keep it simple.
+        if hasattr(dt, "isoformat"):
+            return dt.isoformat()
+    except Exception:
+        pass
+    return timezone.now().isoformat()
+
+
+def _parse_uuid_str(s: object) -> str | None:
+    # Keep dependency surface tiny; validate via uuid.UUID.
+    import uuid
+
+    if not isinstance(s, str):
+        return None
+    raw = s.strip()
+    if not raw:
+        return None
+    try:
+        uuid.UUID(raw)
+        return raw
+    except Exception:
+        return None
+
+
+@csrf_exempt
+def db_sessions(request):
+    """GET/POST /api/db/sessions/ - minimal DB-backed chat sessions API."""
+    if request.method == "GET":
+        items = []
+        for s in ChatSession.objects.all().order_by("-created_at")[:200]:
+            items.append(
+                {
+                    "id": str(s.id),
+                    "title": s.title,
+                    "createdAtIso": _dt_iso(s.created_at),
+                }
+            )
+        return JsonResponse({"sessions": items})
+
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except json.JSONDecodeError:
+        body = {}
+
+    title = body.get("title")
+    title = title.strip() if isinstance(title, str) and title.strip() else "Council session"
+    s = ChatSession.objects.create(title=title)
+    return JsonResponse({"session": {"id": str(s.id), "title": s.title, "createdAtIso": _dt_iso(s.created_at)}})
+
+
+def db_session_messages(request, session_id):
+    """GET /api/db/sessions/<uuid>/messages/ - DB message history ordered by created_at."""
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    sid = _parse_uuid_str(str(session_id))
+    if not sid:
+        return JsonResponse({"error": "invalid session id"}, status=400)
+
+    council_type = request.GET.get("councilType")
+    council_type = council_type.strip().lower() if isinstance(council_type, str) else ""
+    if council_type not in {"", "general", "math"}:
+        return JsonResponse({"error": "invalid councilType"}, status=400)
+
+    try:
+        s = ChatSession.objects.get(id=sid)
+    except Exception:
+        return JsonResponse({"error": "session not found"}, status=404)
+
+    qs = ChatMessage.objects.filter(session=s).order_by("created_at")
+    if council_type:
+        # councilType is stored in metrics to avoid schema migrations.
+        qs = qs.filter(metrics__councilType=council_type)
+
+    items = []
+    for m in qs[:5000]:
+        metrics = m.metrics if isinstance(m.metrics, dict) else {}
+        items.append(
+            {
+                "id": str(m.id),
+                "sessionId": str(s.id),
+                "role": m.role,
+                "modelId": m.model_id,
+                "modelTag": m.model_tag,
+                "createdAtIso": _dt_iso(m.created_at),
+                "text": m.text or "",
+                "verdict": m.verdict,
+                "metrics": metrics,
+                "councilType": metrics.get("councilType") if isinstance(metrics.get("councilType"), str) else None,
+            }
+        )
+
+    return JsonResponse(
+        {
+            "session": {"id": str(s.id), "title": s.title, "createdAtIso": _dt_iso(s.created_at)},
+            "messages": items,
+        }
+    )
 
 # Image generation runs via a local SD backend (Automatic1111 by default).
 # This keeps the project fully offline while Ollama remains used for text + vision.
@@ -311,7 +444,7 @@ def _compress_sd_prompt_via_ollama(
     )
 
     # Keep this snappy; image generation should not hang on prompt compression.
-    out = _ollama_generate_safe(model=model, prompt=instruction, options={"num_predict": 80}, timeout_s=12)
+    out = _ollama_generate_safe(model=model, prompt=instruction, options={"num_predict": NUM_PREDICT_COMPRESS}, timeout_s=12)
     if out.get("ok") is not True:
         return None
 
@@ -1777,6 +1910,40 @@ def council_stream_start(request):
 
     fast_final = bool(body.get("fastFinal"))
 
+    # DB-backed chat session/message (best-effort).
+    session_id_in = _parse_uuid_str(body.get("sessionId"))
+    session_obj: ChatSession | None = None
+    if session_id_in:
+        try:
+            session_obj = ChatSession.objects.get(id=session_id_in)
+        except Exception:
+            session_obj = None
+    if session_obj is None:
+        title = body.get("sessionTitle")
+        title = title.strip() if isinstance(title, str) and title.strip() else "Council session"
+        try:
+            session_obj = ChatSession.objects.create(title=title)
+        except Exception:
+            session_obj = None
+
+    user_db_message: ChatMessage | None = None
+    if session_obj is not None:
+        try:
+            user_db_message = ChatMessage.objects.create(
+                session=session_obj,
+                role=ChatMessage.Role.USER,
+                model_id="",
+                model_tag="",
+                text=prompt,
+                metrics={
+                    "councilType": "general",
+                    **({"imageDataUrl": image_data_url} if isinstance(image_data_url, str) and image_data_url else {}),
+                    **({"visionSummary": vision_summary} if isinstance(vision_summary, str) and vision_summary else {}),
+                },
+            )
+        except Exception:
+            user_db_message = None
+
     stream = StreamRequest.objects.create(
         kind=StreamRequest.Kind.COUNCIL,
         payload={
@@ -1790,10 +1957,36 @@ def council_stream_start(request):
             "rag": rag,
             "web": web,
             "fastFinal": fast_final,
+            **(
+                {
+                    "chatSessionId": str(session_obj.id),
+                    "chatUserMessageId": str(user_db_message.id) if user_db_message is not None else "",
+                }
+                if session_obj is not None
+                else {}
+            ),
         },
     )
 
-    out = {"id": str(stream.id), "councilRunId": str(council_run.id)}
+    out = {
+        "id": str(stream.id),
+        "councilRunId": str(council_run.id),
+        **(
+            {
+                "session": {
+                    "id": str(session_obj.id),
+                    "title": session_obj.title,
+                    "createdAtIso": _dt_iso(session_obj.created_at),
+                },
+                "userMessage": {
+                    "id": str(user_db_message.id) if user_db_message is not None else "",
+                    "createdAtIso": _dt_iso(user_db_message.created_at) if user_db_message is not None else "",
+                },
+            }
+            if session_obj is not None
+            else {}
+        ),
+    }
     if warning:
         out["warning"] = warning
     return JsonResponse(out)
@@ -1819,6 +2012,7 @@ def council_stream(request):
     vision_summary = vision_summary.strip() if isinstance(vision_summary, str) and vision_summary.strip() else None
     auto_image = payload.get("autoImage") if isinstance(payload.get("autoImage"), dict) else None
     council_run_id = payload.get("councilRunId")
+    chat_session_id = _parse_uuid_str(payload.get("chatSessionId"))
     rag = payload.get("rag")
     web = payload.get("web")
     fast_final = bool(payload.get("fastFinal"))
@@ -1916,7 +2110,7 @@ def council_stream(request):
             for obj in _ollama_stream(
                 model=model,
                 prompt=prompt_with_context,
-                options={"num_predict": 256},
+                options={"num_predict": NUM_PREDICT_ANSWER},
                 images_b64=images_for_model,
                 timeout_s=120 if fast_final else 600,
             ):
@@ -1970,6 +2164,14 @@ def council_stream(request):
             q.put(("end", {"model": model, "stage": "answer", "ok": False, "error": "Stream failed"}))
 
     def gen():
+        chat_session: ChatSession | None = None
+        if chat_session_id:
+            try:
+                chat_session = ChatSession.objects.get(id=chat_session_id)
+            except Exception:
+                chat_session = None
+
+        saved_answer_models: set[str] = set()
         threads = [Thread(target=producer, args=(m,), daemon=True) for m in models]
         for t in threads:
             t.start()
@@ -1977,6 +2179,38 @@ def council_stream(request):
         ended = 0
         while ended < len(models):
             event, data = q.get()
+
+            # Persist each model answer when it completes, so DB timestamps reflect completion ordering.
+            if (
+                event == "end"
+                and data.get("stage") == "answer"
+                and chat_session is not None
+                and isinstance(data.get("model"), str)
+            ):
+                model_tag = data.get("model")
+                if model_tag and model_tag not in saved_answer_models:
+                    saved_answer_models.add(model_tag)
+                    ans = answers_by_model.get(model_tag) if isinstance(answers_by_model, dict) else None
+                    txt = (ans or {}).get("text") if isinstance(ans, dict) else ""
+                    if not isinstance(txt, str):
+                        txt = ""
+                    try:
+                        db_msg = ChatMessage.objects.create(
+                            session=chat_session,
+                            role=ChatMessage.Role.MODEL,
+                            model_id=model_tag,
+                            model_tag=model_tag,
+                            text=txt,
+                            metrics={
+                                "councilType": "general",
+                                **({"streamMetrics": data.get("metrics")} if isinstance(data.get("metrics"), dict) else {}),
+                            },
+                        )
+                        data["dbMessageId"] = str(db_msg.id)
+                        data["createdAtIso"] = _dt_iso(db_msg.created_at)
+                    except Exception:
+                        pass
+
             yield _sse(event, data)
             if event == "end" and data.get("stage") == "answer":
                 ended += 1
@@ -1995,6 +2229,24 @@ def council_stream(request):
             final = {"ok": False, "error": "No model responses available"}
             yield _sse("start", {"model": "council_final", "stage": "final"})
             yield _sse("token", {"model": "council_final", "stage": "final", "token": "No model responses available."})
+            # Persist final to DB (best-effort)
+            final_db_id = ""
+            final_created_iso = ""
+            if chat_session is not None:
+                try:
+                    db_final = ChatMessage.objects.create(
+                        session=chat_session,
+                        role=ChatMessage.Role.MODEL,
+                        model_id="council_final",
+                        model_tag="",
+                        text="No model responses available.",
+                        metrics={"councilType": "general"},
+                    )
+                    final_db_id = str(db_final.id)
+                    final_created_iso = _dt_iso(db_final.created_at)
+                except Exception:
+                    pass
+
             yield _sse(
                 "end",
                 {
@@ -2002,6 +2254,8 @@ def council_stream(request):
                     "stage": "final",
                     "ok": False,
                     "error": "No model responses available",
+                    **({"dbMessageId": final_db_id} if final_db_id else {}),
+                    **({"createdAtIso": final_created_iso} if final_created_iso else {}),
                 },
             )
         elif len(ok_answers) < 2:
@@ -2015,6 +2269,24 @@ def council_stream(request):
             yield _sse("start", {"model": "council_final", "stage": "final"})
             yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
             auto = _maybe_create_auto_image_stream(final.get("text") or "")
+
+            final_db_id = ""
+            final_created_iso = ""
+            if chat_session is not None:
+                try:
+                    db_final = ChatMessage.objects.create(
+                        session=chat_session,
+                        role=ChatMessage.Role.MODEL,
+                        model_id="council_final",
+                        model_tag="",
+                        text=final.get("text") or "",
+                        metrics={"councilType": "general", "reason": final.get("reason")},
+                    )
+                    final_db_id = str(db_final.id)
+                    final_created_iso = _dt_iso(db_final.created_at)
+                except Exception:
+                    pass
+
             yield _sse(
                 "end",
                 {
@@ -2022,6 +2294,8 @@ def council_stream(request):
                     "stage": "final",
                     "ok": True,
                     **(auto or {}),
+                    **({"dbMessageId": final_db_id} if final_db_id else {}),
+                    **({"createdAtIso": final_created_iso} if final_created_iso else {}),
                 },
             )
         else:
@@ -2039,6 +2313,24 @@ def council_stream(request):
                 yield _sse("start", {"model": "council_final", "stage": "final", "bestModel": best_model})
                 yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
                 auto = _maybe_create_auto_image_stream(final.get("text") or "")
+
+                final_db_id = ""
+                final_created_iso = ""
+                if chat_session is not None:
+                    try:
+                        db_final = ChatMessage.objects.create(
+                            session=chat_session,
+                            role=ChatMessage.Role.MODEL,
+                            model_id="council_final",
+                            model_tag="",
+                            text=final.get("text") or "",
+                            metrics={"councilType": "general", "bestModel": best_model, "reason": final.get("reason")},
+                        )
+                        final_db_id = str(db_final.id)
+                        final_created_iso = _dt_iso(db_final.created_at)
+                    except Exception:
+                        pass
+
                 yield _sse(
                     "end",
                     {
@@ -2046,6 +2338,8 @@ def council_stream(request):
                         "stage": "final",
                         "ok": True,
                         **(auto or {}),
+                        **({"dbMessageId": final_db_id} if final_db_id else {}),
+                        **({"createdAtIso": final_created_iso} if final_created_iso else {}),
                     },
                 )
             else:
@@ -2054,7 +2348,7 @@ def council_stream(request):
 
                 def _critique_task(reviewer: str) -> dict:
                     critique_prompt = _build_critique_prompt(reviewer, prompt_for_deliberation, ok_answers, history)
-                    out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": 256})
+                    out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": NUM_PREDICT_CRITIQUE})
                     if out.get("ok") is not True:
                         return {
                             "reviewer": reviewer,
@@ -2134,7 +2428,7 @@ def council_stream(request):
                 full_final = ""
                 last_done_obj: dict | None = None
                 try:
-                    for obj in _ollama_stream(best_model, final_prompt, options={"num_predict": 2048}):
+                    for obj in _ollama_stream(best_model, final_prompt, options={"num_predict": NUM_PREDICT_FINAL}):
                         if obj.get("done") is True:
                             last_done_obj = obj
                             break
@@ -2156,6 +2450,24 @@ def council_stream(request):
                         },
                     }
                     auto = _maybe_create_auto_image_stream(final.get("text") or "")
+
+                    final_db_id = ""
+                    final_created_iso = ""
+                    if chat_session is not None:
+                        try:
+                            db_final = ChatMessage.objects.create(
+                                session=chat_session,
+                                role=ChatMessage.Role.MODEL,
+                                model_id="council_final",
+                                model_tag="",
+                                text=final.get("text") or "",
+                                metrics={"councilType": "general", "bestModel": best_model, "votes": votes, "finalMetrics": final.get("metrics")},
+                            )
+                            final_db_id = str(db_final.id)
+                            final_created_iso = _dt_iso(db_final.created_at)
+                        except Exception:
+                            pass
+
                     yield _sse(
                         "end",
                         {
@@ -2163,6 +2475,8 @@ def council_stream(request):
                             "stage": "final",
                             "ok": True,
                             **(auto or {}),
+                            **({"dbMessageId": final_db_id} if final_db_id else {}),
+                            **({"createdAtIso": final_created_iso} if final_created_iso else {}),
                         },
                     )
                 except Exception:
@@ -2177,6 +2491,24 @@ def council_stream(request):
                     }
                     yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
                     auto = _maybe_create_auto_image_stream(final.get("text") or "")
+
+                    final_db_id = ""
+                    final_created_iso = ""
+                    if chat_session is not None:
+                        try:
+                            db_final = ChatMessage.objects.create(
+                                session=chat_session,
+                                role=ChatMessage.Role.MODEL,
+                                model_id="council_final",
+                                model_tag="",
+                                text=final.get("text") or "",
+                                metrics={"councilType": "general", "bestModel": best_model, "votes": votes, "reason": final.get("reason")},
+                            )
+                            final_db_id = str(db_final.id)
+                            final_created_iso = _dt_iso(db_final.created_at)
+                        except Exception:
+                            pass
+
                     yield _sse(
                         "end",
                         {
@@ -2184,6 +2516,8 @@ def council_stream(request):
                             "stage": "final",
                             "ok": True,
                             **(auto or {}),
+                            **({"dbMessageId": final_db_id} if final_db_id else {}),
+                            **({"createdAtIso": final_created_iso} if final_created_iso else {}),
                         },
                     )
 
@@ -2297,6 +2631,36 @@ def math_council_stream_start(request):
     web = _extract_web_spec(body)
     fast_final = bool(body.get("fastFinal"))
 
+    # DB-backed chat session/message (best-effort).
+    session_id_in = _parse_uuid_str(body.get("sessionId"))
+    session_obj: ChatSession | None = None
+    if session_id_in:
+        try:
+            session_obj = ChatSession.objects.get(id=session_id_in)
+        except Exception:
+            session_obj = None
+    if session_obj is None:
+        title = body.get("sessionTitle")
+        title = title.strip() if isinstance(title, str) and title.strip() else "Math council session"
+        try:
+            session_obj = ChatSession.objects.create(title=title)
+        except Exception:
+            session_obj = None
+
+    user_db_message: ChatMessage | None = None
+    if session_obj is not None:
+        try:
+            user_db_message = ChatMessage.objects.create(
+                session=session_obj,
+                role=ChatMessage.Role.USER,
+                model_id="",
+                model_tag="",
+                text=prompt,
+                metrics={"councilType": "math"},
+            )
+        except Exception:
+            user_db_message = None
+
     stream = StreamRequest.objects.create(
         kind=StreamRequest.Kind.MATH_COUNCIL,
         payload={
@@ -2306,20 +2670,42 @@ def math_council_stream_start(request):
             "rag": rag,
             "web": web,
             "fastFinal": fast_final,
+            **(
+                {
+                    "chatSessionId": str(session_obj.id),
+                    "chatUserMessageId": str(user_db_message.id) if user_db_message is not None else "",
+                }
+                if session_obj is not None
+                else {}
+            ),
         },
     )
 
-    return JsonResponse(
-        {
-            "id": str(stream.id),
-            "models": [
-                {"id": m.id, "name": m.name, "tag": m.tag}
-                for m in configured
-                if m.tag in set(chosen_tags)
-            ],
-            "finalModel": load_math_council_final_model_tag([m for m in configured if m.tag in set(chosen_tags)] or configured),
-        }
-    )
+    out = {
+        "id": str(stream.id),
+        "models": [
+            {"id": m.id, "name": m.name, "tag": m.tag}
+            for m in configured
+            if m.tag in set(chosen_tags)
+        ],
+        "finalModel": load_math_council_final_model_tag([m for m in configured if m.tag in set(chosen_tags)] or configured),
+        **(
+            {
+                "session": {
+                    "id": str(session_obj.id),
+                    "title": session_obj.title,
+                    "createdAtIso": _dt_iso(session_obj.created_at),
+                },
+                "userMessage": {
+                    "id": str(user_db_message.id) if user_db_message is not None else "",
+                    "createdAtIso": _dt_iso(user_db_message.created_at) if user_db_message is not None else "",
+                },
+            }
+            if session_obj is not None
+            else {}
+        ),
+    }
+    return JsonResponse(out)
 
 
 def math_council_stream(request):
@@ -2340,6 +2726,7 @@ def math_council_stream(request):
     rag = payload.get("rag")
     web = payload.get("web")
     fast_final = bool(payload.get("fastFinal"))
+    chat_session_id = _parse_uuid_str(payload.get("chatSessionId"))
 
     if not prompt:
         return JsonResponse({"error": "invalid stream payload"}, status=400)
@@ -2379,7 +2766,7 @@ def math_council_stream(request):
             for obj in _ollama_stream(
                 model=model,
                 prompt=prompt_with_context,
-                options={"num_predict": 2048},
+                options={"num_predict": NUM_PREDICT_ANSWER},
                 timeout_s=120 if fast_final else 600,
             ):
                 if obj.get("done") is True:
@@ -2455,6 +2842,14 @@ def math_council_stream(request):
         return "\n".join(parts).strip()
 
     def gen():
+        chat_session: ChatSession | None = None
+        if chat_session_id:
+            try:
+                chat_session = ChatSession.objects.get(id=chat_session_id)
+            except Exception:
+                chat_session = None
+
+        saved_answer_models: set[str] = set()
         threads = [Thread(target=producer, args=(m,), daemon=True) for m in models]
         for t in threads:
             t.start()
@@ -2462,6 +2857,37 @@ def math_council_stream(request):
         ended = 0
         while ended < len(models):
             event, data = q.get()
+
+            if (
+                event == "end"
+                and data.get("stage") == "answer"
+                and chat_session is not None
+                and isinstance(data.get("model"), str)
+            ):
+                model_tag = data.get("model")
+                if model_tag and model_tag not in saved_answer_models:
+                    saved_answer_models.add(model_tag)
+                    ans = answers_by_model.get(model_tag) if isinstance(answers_by_model, dict) else None
+                    txt = (ans or {}).get("text") if isinstance(ans, dict) else ""
+                    if not isinstance(txt, str):
+                        txt = ""
+                    try:
+                        db_msg = ChatMessage.objects.create(
+                            session=chat_session,
+                            role=ChatMessage.Role.MODEL,
+                            model_id=model_tag,
+                            model_tag=model_tag,
+                            text=txt,
+                            metrics={
+                                "councilType": "math",
+                                **({"streamMetrics": data.get("metrics")} if isinstance(data.get("metrics"), dict) else {}),
+                            },
+                        )
+                        data["dbMessageId"] = str(db_msg.id)
+                        data["createdAtIso"] = _dt_iso(db_msg.created_at)
+                    except Exception:
+                        pass
+
             yield _sse(event, data)
             if event == "end" and data.get("stage") == "answer":
                 ended += 1
@@ -2491,7 +2917,7 @@ def math_council_stream(request):
         full_final = ""
         last_done_obj: dict | None = None
         try:
-            for obj in _ollama_stream(final_model, final_prompt, options={"num_predict": 2048}):
+            for obj in _ollama_stream(final_model, final_prompt, options={"num_predict": NUM_PREDICT_FINAL}):
                 if obj.get("done") is True:
                     last_done_obj = obj
                     break
@@ -2996,7 +3422,7 @@ def council(request):
                 _ollama_generate_safe,
                 m,
                 prompt_with_context,
-                {"num_predict": 256},
+                {"num_predict": NUM_PREDICT_ANSWER},
                 images_b64 if images_b64 and m not in vision_guard else None,
             ): m
             for m in models
@@ -3047,7 +3473,7 @@ def council(request):
 
     def _critique_task(reviewer: str) -> dict:
         critique_prompt = _build_critique_prompt(reviewer, prompt_for_deliberation, ok_answers, history)
-        out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": 256})
+        out = _ollama_generate_safe(reviewer, critique_prompt, {"num_predict": NUM_PREDICT_CRITIQUE})
         if out.get("ok") is not True:
             return {
                 "reviewer": reviewer,
@@ -3116,7 +3542,7 @@ def council(request):
 
     # 3) Final answer: winner model synthesizes improvements
     final_prompt = _build_final_prompt(prompt_for_deliberation, best_model, ok_answers, ok_critiques, history)
-    final_out = _ollama_generate_safe(best_model, final_prompt, {"num_predict": 384})
+    final_out = _ollama_generate_safe(best_model, final_prompt, {"num_predict": NUM_PREDICT_FINAL})
     if final_out.get("ok") is True:
         final = {
             "ok": True,
