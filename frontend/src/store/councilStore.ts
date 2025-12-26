@@ -7,6 +7,7 @@ import type {
   ChatSession,
   CouncilMode,
   CouncilModel,
+  CouncilType,
   Verdict,
 } from "../types";
 
@@ -20,10 +21,14 @@ function uid(prefix: string): string {
 
 type HistoryItem = { role: "user" | "model"; text: string; model?: string };
 
-function buildCouncilHistory(messages: ChatMessage[], sessionId: string): HistoryItem[] {
+function buildCouncilHistory(
+  messages: ChatMessage[],
+  sessionId: string,
+  finalModelId: string = "council_final"
+): HistoryItem[] {
   const sessionMessages = messages.filter((m) => m.sessionId === sessionId);
   const relevant = sessionMessages.filter(
-    (m) => m.role === "user" || (m.role === "model" && m.modelId === "council_final")
+    (m) => m.role === "user" || (m.role === "model" && m.modelId === finalModelId)
   );
   return relevant
     .slice(-12)
@@ -64,6 +69,9 @@ type RAGState = {
 
 type CouncilState = {
   mode: CouncilMode;
+  councilType: CouncilType;
+  generalModels: CouncilModel[];
+  mathModels: CouncilModel[];
   sessions: ChatSession[];
   activeSessionId: string;
   models: CouncilModel[];
@@ -75,6 +83,7 @@ type CouncilState = {
   createSession: () => void;
   setActiveSessionId: (id: string) => void;
   setMode: (mode: CouncilMode) => void;
+  setCouncilType: (councilType: CouncilType) => Promise<void>;
   setSelectedModelId: (modelId: string) => void;
   toggleRag: () => void;
   toggleWeb: () => void;
@@ -99,6 +108,9 @@ export const useCouncilStore = create<CouncilState>()(
   persist(
     (set, get): CouncilState => ({
       mode: "council",
+      councilType: "general",
+      generalModels: defaultModels,
+      mathModels: [],
       sessions: defaultSessions,
       activeSessionId: defaultSessions[0]?.id ?? "s-001",
       models: defaultModels,
@@ -127,6 +139,52 @@ export const useCouncilStore = create<CouncilState>()(
 
       setActiveSessionId: (id) => set({ activeSessionId: id }),
       setMode: (mode) => set({ mode }),
+
+      setCouncilType: async (councilType) => {
+        const current = get().councilType;
+        if (councilType === current) return;
+
+        if (councilType === "general") {
+          const generalModels = get().generalModels;
+          set({ councilType, models: generalModels });
+          return;
+        }
+
+        // math
+        const existing = get().mathModels;
+        if (existing.length) {
+          set({ councilType, models: existing });
+          return;
+        }
+
+        const res = await fetch("/api/math-council/models/");
+        const payload = await res.json().catch(() => null);
+        if (!res.ok || !payload?.models || !Array.isArray(payload.models)) {
+          const details = payload?.details || payload?.error || `HTTP ${res.status}`;
+          throw new Error(details);
+        }
+
+        const palette = defaultModels.map((m) => m.colorClass).filter(Boolean);
+        const nextModels: CouncilModel[] = payload.models
+          .map((m: any, idx: number) => {
+            const id = typeof m?.id === "string" ? m.id : `math_${idx + 1}`;
+            const name = typeof m?.name === "string" ? m.name : (typeof m?.tag === "string" ? m.tag : id);
+            const tag = typeof m?.tag === "string" ? m.tag : "";
+            const colorClass = palette[idx % palette.length] || "text-council-muted";
+            return {
+              id,
+              name,
+              ollamaModel: tag,
+              colorClass,
+              status: "idle",
+              metrics: { tokens: 0 },
+            } as CouncilModel;
+          })
+          .filter((m: CouncilModel) => Boolean((m.ollamaModel ?? "").trim()));
+
+        set({ councilType, mathModels: nextModels, models: nextModels });
+      },
+
       setSelectedModelId: (modelId) => set({ selectedModelId: modelId }),
 
       toggleRag: () =>
@@ -138,7 +196,9 @@ export const useCouncilStore = create<CouncilState>()(
         const prompt = (basePrompt || "").trim();
         if (!prompt) throw new Error("Prompt is required");
 
-        const { activeSessionId } = get();
+        const { activeSessionId, councilType } = get();
+        const finalModelId = councilType === "math" ? "math_council_final" : "council_final";
+        const streamBase = councilType === "math" ? "/api/math-council" : "/api/council";
         const targetModels = get().models;
 
         const tags = targetModels
@@ -179,7 +239,7 @@ export const useCouncilStore = create<CouncilState>()(
           id: finalResponseId,
           sessionId: activeSessionId,
           role: "model",
-          modelId: "council_final",
+          modelId: finalModelId,
           createdAtIso: nowIso(),
           text: "Refining prompt…",
           verdict: "unmarked",
@@ -229,7 +289,7 @@ export const useCouncilStore = create<CouncilState>()(
         // 5 minute inactivity timeout.
         const INACTIVITY_TIMEOUT_MS = 5 * 60_000;
 
-        const startRes = await fetch("/api/council/stream/start/", {
+        const startRes = await fetch(`${streamBase}/stream/start/`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -249,7 +309,7 @@ export const useCouncilStore = create<CouncilState>()(
         const streamId: string = startPayload.id;
 
         return await new Promise<string>((resolve, reject) => {
-          const es = new EventSource(`/api/council/stream/?id=${encodeURIComponent(streamId)}`);
+          const es = new EventSource(`${streamBase}/stream/?id=${encodeURIComponent(streamId)}`);
 
           const modelIdByTag = new Map<string, string>();
           for (const m of targetModels) {
@@ -298,7 +358,7 @@ export const useCouncilStore = create<CouncilState>()(
             resetTimer();
             try {
               const data = JSON.parse((evt as MessageEvent).data);
-              if (data?.model === "council_final" && data?.stage === "final") {
+              if (data?.model === finalModelId && data?.stage === "final") {
                 useCouncilStore.setState((s) => ({
                   messages: s.messages.map((m) => (m.id === finalResponseId ? { ...m, text: "" } : m)),
                 }));
@@ -316,7 +376,7 @@ export const useCouncilStore = create<CouncilState>()(
               const token: string = data?.token || "";
               if (!token) return;
 
-              if (data?.model === "council_final" && stage === "final") {
+              if (data?.model === finalModelId && stage === "final") {
                 finalText += token;
                 bufferAppend(finalResponseId, token);
                 return;
@@ -348,7 +408,7 @@ export const useCouncilStore = create<CouncilState>()(
               const stage = data?.stage;
               const ok: boolean = Boolean(data?.ok);
 
-              if (data?.model === "council_final" && stage === "final") {
+              if (data?.model === finalModelId && stage === "final") {
                 finalEnded = true;
                 if (!ok) {
                   const errMsg = data?.error || "Council refinement failed";
@@ -489,7 +549,9 @@ export const useCouncilStore = create<CouncilState>()(
         const autoImage = opts?.autoImage;
         const autoImageEnabled = Boolean(autoImage?.enabled);
 
-        const { activeSessionId } = get();
+        const { activeSessionId, councilType } = get();
+        const finalModelId = councilType === "math" ? "math_council_final" : "council_final";
+        const streamBase = councilType === "math" ? "/api/math-council" : "/api/council";
         const priorMessages = get().messages;
         const targetModels = get().models;
         const tags = targetModels
@@ -539,7 +601,7 @@ export const useCouncilStore = create<CouncilState>()(
           id: finalResponseId,
           sessionId: activeSessionId,
           role: "model",
-          modelId: "council_final",
+          modelId: finalModelId,
           createdAtIso: nowIso(),
           text: "Processing final answer…",
           verdict: "unmarked",
@@ -585,10 +647,10 @@ export const useCouncilStore = create<CouncilState>()(
           if (rafId === null) rafId = requestAnimationFrame(flushPending);
         };
 
-        const history = buildCouncilHistory(priorMessages, activeSessionId);
+        const history = buildCouncilHistory(priorMessages, activeSessionId, finalModelId);
 
         try {
-          const startRes = await fetch("/api/council/stream/start/", {
+          const startRes = await fetch(`${streamBase}/stream/start/`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -597,7 +659,7 @@ export const useCouncilStore = create<CouncilState>()(
               history,
               image: hasImage ? imageDataUrl : undefined,
               visionSummary: summary || undefined,
-              autoImage: autoImageEnabled
+              autoImage: councilType === "general" && autoImageEnabled
                 ? {
                     enabled: true,
                     model: (autoImage?.model || "").trim() || undefined,
@@ -614,7 +676,7 @@ export const useCouncilStore = create<CouncilState>()(
           }
 
           await new Promise<void>((resolve, reject) => {
-            const es = new EventSource(`/api/council/stream/?id=${encodeURIComponent(startPayload.id)}`);
+            const es = new EventSource(`${streamBase}/stream/?id=${encodeURIComponent(startPayload.id)}`);
 
             let imgEs: EventSource | null = null;
             let imageMessageId: string | null = null;
@@ -750,7 +812,7 @@ export const useCouncilStore = create<CouncilState>()(
             es.addEventListener("start", (evt) => {
               try {
                 const data = JSON.parse((evt as MessageEvent).data);
-                if (data?.model === "council_final" && data?.stage === "final") {
+                if (data?.model === finalModelId && data?.stage === "final") {
                   useCouncilStore.setState((s) => ({
                     messages: s.messages.map((m) => (m.id === finalResponseId ? { ...m, text: "" } : m)),
                   }));
@@ -767,7 +829,7 @@ export const useCouncilStore = create<CouncilState>()(
                 const token: string = data?.token || "";
                 if (!token) return;
 
-                if (data?.model === "council_final" && stage === "final") {
+                if (data?.model === finalModelId && stage === "final") {
                   bufferAppend(finalResponseId, token);
                   return;
                 }
@@ -798,16 +860,17 @@ export const useCouncilStore = create<CouncilState>()(
                 const stage = data?.stage;
                 const ok: boolean = Boolean(data?.ok);
 
-                if (data?.model === "council_final" && stage === "final") {
+                if (data?.model === finalModelId && stage === "final") {
                   finalEnded = true;
 
-                  const imageStreamId: string = typeof data?.imageStreamId === "string" ? data.imageStreamId : "";
-                  const imageModel: string = typeof data?.imageModel === "string" ? data.imageModel : "";
-                  const imagePrompt: string = typeof data?.imagePrompt === "string" ? data.imagePrompt : "";
-
-                  if (ok && imageStreamId) {
-                    // Do not block the council stream completion on image generation.
-                    startImageStream(imageStreamId, imageModel || undefined, imagePrompt || undefined);
+                  if (councilType === "general") {
+                    const imageStreamId: string = typeof data?.imageStreamId === "string" ? data.imageStreamId : "";
+                    const imageModel: string = typeof data?.imageModel === "string" ? data.imageModel : "";
+                    const imagePrompt: string = typeof data?.imagePrompt === "string" ? data.imagePrompt : "";
+                    if (ok && imageStreamId) {
+                      // Do not block the council stream completion on image generation.
+                      startImageStream(imageStreamId, imageModel || undefined, imagePrompt || undefined);
+                    }
                   }
 
                   if (!ok) {
@@ -928,7 +991,7 @@ export const useCouncilStore = create<CouncilState>()(
     }
     if (!trimmed && !hasImage) return;
 
-    const { activeSessionId, mode, selectedModelId, webEnabled } = get();
+    const { activeSessionId, mode, selectedModelId, webEnabled, councilType } = get();
 
     const priorMessages = get().messages;
 
@@ -936,6 +999,9 @@ export const useCouncilStore = create<CouncilState>()(
       mode === "council" || mode === "research"
         ? get().models
         : get().models.filter((m) => m.id === selectedModelId);
+
+    const finalModelId = councilType === "math" ? "math_council_final" : "council_final";
+    const streamBase = councilType === "math" ? "/api/math-council" : "/api/council";
 
     const userMessage: ChatMessage = {
       id: uid("m"),
@@ -973,7 +1039,7 @@ export const useCouncilStore = create<CouncilState>()(
             id: finalResponseId,
             sessionId: activeSessionId,
             role: "model",
-            modelId: "council_final",
+            modelId: finalModelId,
             createdAtIso: nowIso(),
             text: "Processing final answer…",
             verdict: "unmarked",
@@ -1032,7 +1098,7 @@ export const useCouncilStore = create<CouncilState>()(
     if (mode === "council") {
       if (!finalResponseId) return;
 
-      const history = buildCouncilHistory(priorMessages, activeSessionId);
+      const history = buildCouncilHistory(priorMessages, activeSessionId, finalModelId);
 
       (async () => {
         try {
@@ -1046,7 +1112,7 @@ export const useCouncilStore = create<CouncilState>()(
             .map((m) => (m.ollamaModel ?? "").trim())
             .filter(Boolean);
 
-          const startRes = await fetch("/api/council/stream/start/", {
+          const startRes = await fetch(`${streamBase}/stream/start/`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -1066,7 +1132,7 @@ export const useCouncilStore = create<CouncilState>()(
           }
 
           // Clear the "Processing final answer…" placeholder once final stage begins.
-          const es = new EventSource(`/api/council/stream/?id=${encodeURIComponent(startPayload.id)}`);
+          const es = new EventSource(`${streamBase}/stream/?id=${encodeURIComponent(startPayload.id)}`);
 
           const modelIdByTag = new Map<string, string>();
           for (const m of targetModels) {
@@ -1080,7 +1146,7 @@ export const useCouncilStore = create<CouncilState>()(
           es.addEventListener("start", (evt) => {
             try {
               const data = JSON.parse((evt as MessageEvent).data);
-              if (data?.model === "council_final" && data?.stage === "final") {
+              if (data?.model === finalModelId && data?.stage === "final") {
                 useCouncilStore.setState((s) => ({
                   messages: s.messages.map((m) =>
                     m.id === finalResponseId ? { ...m, text: "" } : m
@@ -1099,7 +1165,7 @@ export const useCouncilStore = create<CouncilState>()(
               const token: string = data?.token || "";
               if (!token) return;
 
-              if (data?.model === "council_final" && stage === "final") {
+              if (data?.model === finalModelId && stage === "final") {
                 bufferAppend(finalResponseId, token);
                 return;
               }
@@ -1129,7 +1195,7 @@ export const useCouncilStore = create<CouncilState>()(
               const stage = data?.stage;
               const ok: boolean = Boolean(data?.ok);
 
-              if (data?.model === "council_final" && stage === "final") {
+              if (data?.model === finalModelId && stage === "final") {
                 finalEnded = true;
                 if (!ok) {
                   useCouncilStore.setState((s) => ({

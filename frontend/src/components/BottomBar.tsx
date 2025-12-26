@@ -13,6 +13,8 @@ const modes: Array<{ id: CouncilMode; label: string }> = [
 export function BottomBar() {
   const {
     mode,
+    councilType,
+    setCouncilType,
     setMode,
     sendUserMessage,
     regenerateLastPrompt,
@@ -666,6 +668,35 @@ export function BottomBar() {
               );
             })}
           </div>
+
+          {mode === "council" ? (
+            <div className="ml-3 flex items-center gap-1 rounded-md border border-council-border bg-black/20 p-0.5">
+              <button
+                type="button"
+                className={
+                  "rounded px-2 py-1 text-xs font-semibold " +
+                  (councilType === "general"
+                    ? "bg-council-blue text-white"
+                    : "text-council-muted hover:text-council-text")
+                }
+                onClick={() => void setCouncilType("general")}
+              >
+                General
+              </button>
+              <button
+                type="button"
+                className={
+                  "rounded px-2 py-1 text-xs font-semibold " +
+                  (councilType === "math"
+                    ? "bg-council-blue text-white"
+                    : "text-council-muted hover:text-council-text")
+                }
+                onClick={() => void setCouncilType("math")}
+              >
+                Math
+              </button>
+            </div>
+          ) : null}
 
           <div className="flex-1" />
 

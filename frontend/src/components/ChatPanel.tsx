@@ -116,18 +116,21 @@ export function ChatPanel() {
                 </div>
 
                 {(() => {
-                  const finalMsg = round.modelById.get("council_final");
-                  if (!finalMsg?.text?.trim()) return null;
-                  return (
-                    <div className="rounded-xl border border-council-border bg-black/20 p-4">
+                  const finals = [
+                    round.modelById.get("council_final"),
+                    round.modelById.get("math_council_final"),
+                  ].filter((m) => Boolean(m?.text?.trim()));
+                  if (finals.length === 0) return null;
+                  return finals.map((finalMsg) => (
+                    <div key={finalMsg!.id} className="rounded-xl border border-council-border bg-black/20 p-4">
                       <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
                         Final Answer
                       </div>
                       <div className="whitespace-pre-wrap text-sm leading-relaxed">
-                        {finalMsg.text}
+                        {finalMsg!.text}
                       </div>
                     </div>
-                  );
+                  ));
                 })()}
 
                 {(() => {

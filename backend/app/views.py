@@ -18,6 +18,11 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.static import serve as static_serve
 
 from .models import CouncilRun, RagIndex, StreamRequest
+from .math_council_config import (
+    MATH_COUNCIL_SYSTEM_PROMPT,
+    load_math_council_final_model_tag,
+    load_math_council_models,
+)
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -816,6 +821,38 @@ def _ollama_stream(
                 continue
             if isinstance(obj, dict):
                 yield obj
+
+
+def _ollama_installed_model_tags(timeout_s: float = 1.5) -> set[str]:
+    """Return the set of model tags currently installed in Ollama."""
+
+    url = f"{OLLAMA_BASE_URL}/api/tags"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        return set()
+    models = data.get("models")
+    if not isinstance(models, list):
+        return set()
+    out: set[str] = set()
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        name = m.get("name")
+        if isinstance(name, str) and name.strip():
+            out.add(name.strip())
+    return out
+
+
+def _ollama_http_error_user_message(model: str, exc: urllib.error.HTTPError, body_txt: str) -> str:
+    """Turn an Ollama HTTPError into a user-facing message."""
+
+    if exc.code == 404:
+        # Common Ollama response: {"error":"model 'X' not found"}
+        return f"Model not installed: {model}. Run: ollama pull {model}"
+    return f"Ollama HTTP {exc.code}"
 
 
 def _parse_image_data_url(data_url: object) -> str | None:
@@ -2160,6 +2197,337 @@ def council_stream(request):
                 )
             except Exception:
                 pass
+
+    resp = StreamingHttpResponse(gen(), content_type="text/event-stream")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-Accel-Buffering"] = "no"
+    return resp
+
+
+def math_council_models(request):
+    """GET /api/math-council/models/ -> configured Math Council models."""
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    configured = load_math_council_models()
+    try:
+        installed = _ollama_installed_model_tags(timeout_s=1.5)
+    except Exception:
+        installed = set()
+
+    usable = [m for m in configured if not installed or m.tag in installed]
+    missing = [m.tag for m in configured if installed and m.tag not in installed]
+
+    final_model = load_math_council_final_model_tag(usable or configured)
+    return JsonResponse(
+        {
+            "models": [{"id": m.id, "name": m.name, "tag": m.tag} for m in usable],
+            "finalModel": final_model,
+            "missingModels": missing,
+            "hint": "Install missing models with: ollama pull <model>" if missing else "",
+        }
+    )
+
+
+@csrf_exempt
+def math_council_stream_start(request):
+    """POST /api/math-council/stream/start/ -> returns a stream id for SSE."""
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        body = json.loads((request.body or b"{}").decode("utf-8"))
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    prompt, _image_data_url = _extract_text_and_image_from_body(body)
+    history = body.get("history")
+
+    if not prompt:
+        return JsonResponse({"error": "prompt is required"}, status=400)
+
+    configured = load_math_council_models()
+    configured_tags = [m.tag for m in configured]
+    allowed = set(configured_tags)
+
+    requested_models = body.get("models")
+    if isinstance(requested_models, str):
+        requested_models = [requested_models]
+    if requested_models is None:
+        requested_models = []
+    if not isinstance(requested_models, list):
+        return JsonResponse({"error": "models must be a list (or string)"}, status=400)
+    requested_tags = [m.strip() for m in requested_models if isinstance(m, str) and m.strip()]
+
+    # Default: use all configured math models.
+    chosen_tags = configured_tags
+    if requested_tags:
+        invalid = [t for t in requested_tags if t not in allowed]
+        if invalid:
+            return JsonResponse(
+                {
+                    "error": "Unknown math council model tag",
+                    "invalid": invalid,
+                    "allowed": configured_tags,
+                },
+                status=400,
+            )
+        chosen_tags = requested_tags
+
+    # Filter to installed models (avoid streaming a bunch of 404s).
+    try:
+        installed = _ollama_installed_model_tags(timeout_s=1.5)
+    except Exception:
+        installed = set()
+
+    if installed:
+        missing = [t for t in chosen_tags if t not in installed]
+        chosen_tags = [t for t in chosen_tags if t in installed]
+        if not chosen_tags:
+            return JsonResponse(
+                {
+                    "error": "No Math Council models are installed in Ollama",
+                    "missingModels": missing,
+                    "hint": "Install at least one model with: ollama pull <model>",
+                },
+                status=400,
+            )
+
+    rag = _extract_rag_spec(body)
+    web = _extract_web_spec(body)
+    fast_final = bool(body.get("fastFinal"))
+
+    stream = StreamRequest.objects.create(
+        kind=StreamRequest.Kind.MATH_COUNCIL,
+        payload={
+            "prompt": prompt,
+            "history": history,
+            "models": chosen_tags,
+            "rag": rag,
+            "web": web,
+            "fastFinal": fast_final,
+        },
+    )
+
+    return JsonResponse(
+        {
+            "id": str(stream.id),
+            "models": [
+                {"id": m.id, "name": m.name, "tag": m.tag}
+                for m in configured
+                if m.tag in set(chosen_tags)
+            ],
+            "finalModel": load_math_council_final_model_tag([m for m in configured if m.tag in set(chosen_tags)] or configured),
+        }
+    )
+
+
+def math_council_stream(request):
+    """GET /api/math-council/stream/?id=... -> SSE token stream across Math Council models."""
+    stream_id = request.GET.get("id")
+    if not stream_id:
+        return JsonResponse({"error": "id is required"}, status=400)
+
+    try:
+        sr = StreamRequest.objects.get(id=stream_id, kind=StreamRequest.Kind.MATH_COUNCIL)
+    except Exception:
+        return JsonResponse({"error": "stream not found"}, status=404)
+
+    payload = sr.payload if isinstance(sr.payload, dict) else {}
+    prompt = (payload.get("prompt") or "").strip()
+    history = payload.get("history")
+    models = payload.get("models")
+    rag = payload.get("rag")
+    web = payload.get("web")
+    fast_final = bool(payload.get("fastFinal"))
+
+    if not prompt:
+        return JsonResponse({"error": "invalid stream payload"}, status=400)
+    if not isinstance(models, list) or not models:
+        return JsonResponse({"error": "invalid stream payload"}, status=400)
+
+    configured = load_math_council_models()
+    final_model = load_math_council_final_model_tag(configured)
+
+    # Apply prompt augmentation once at start (web + rag), then attach history.
+    prompt_for_deliberation = prompt
+    web_ctx = _maybe_build_web_context(
+        {"web": web} if isinstance(web, dict) else {"web": bool(web)},
+        fallback_query=prompt,
+    )
+    if web_ctx:
+        prompt_for_deliberation = _attach_web_context(prompt_for_deliberation, web_ctx)
+
+    rag_ctx = _maybe_build_rag_context({"rag": rag} if isinstance(rag, dict) else {})
+    if rag_ctx:
+        prompt_for_deliberation = _attach_rag_context(prompt_for_deliberation, rag_ctx)
+
+    prompt_with_context = _build_contextual_prompt(prompt_for_deliberation, history)
+    prompt_with_context = f"{MATH_COUNCIL_SYSTEM_PROMPT}\n\n{prompt_with_context}".strip()
+
+    q: Queue[tuple[str, dict]] = Queue()
+    answers_by_model: dict[str, dict] = {}
+
+    def producer(model: str) -> None:
+        started_at_ms = time.perf_counter() * 1000.0
+        q.put(("start", {"model": model, "stage": "answer"}))
+        full_text = ""
+        first_token_at_ms: float | None = None
+        last_done_obj: dict | None = None
+
+        try:
+            for obj in _ollama_stream(
+                model=model,
+                prompt=prompt_with_context,
+                options={"num_predict": 384},
+                timeout_s=120 if fast_final else 600,
+            ):
+                if obj.get("done") is True:
+                    last_done_obj = obj
+                    break
+                chunk = obj.get("response") or ""
+                if not isinstance(chunk, str) or not chunk:
+                    continue
+                if first_token_at_ms is None:
+                    first_token_at_ms = time.perf_counter() * 1000.0
+                full_text += chunk
+                q.put(("token", {"model": model, "stage": "answer", "token": chunk}))
+
+            completed_at_ms = time.perf_counter() * 1000.0
+            answers_by_model[model] = {
+                "model": model,
+                "ok": True,
+                "text": full_text,
+                "metrics": {
+                    "startedAtMs": started_at_ms,
+                    "firstTokenAtMs": first_token_at_ms,
+                    "completedAtMs": completed_at_ms,
+                    "evalCount": (last_done_obj or {}).get("eval_count"),
+                    "totalDurationNs": (last_done_obj or {}).get("total_duration"),
+                    "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
+                },
+            }
+            q.put(("end", {"model": model, "stage": "answer", "ok": True, "metrics": answers_by_model[model]["metrics"]}))
+        except urllib.error.HTTPError as exc:
+            try:
+                body_txt = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                body_txt = ""
+            err_msg = _ollama_http_error_user_message(model, exc, body_txt)
+            answers_by_model[model] = {
+                "model": model,
+                "ok": False,
+                "error": err_msg,
+                "details": body_txt.strip()[:2000],
+                "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+            }
+            q.put(("end", {"model": model, "stage": "answer", "ok": False, "error": err_msg}))
+        except Exception as exc:
+            answers_by_model[model] = {
+                "model": model,
+                "ok": False,
+                "error": "Stream failed",
+                "details": str(exc),
+                "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+            }
+            q.put(("end", {"model": model, "stage": "answer", "ok": False, "error": "Stream failed"}))
+
+    def _build_math_final_prompt(question: str, answers: list[dict]) -> str:
+        parts: list[str] = [
+            MATH_COUNCIL_SYSTEM_PROMPT.strip(),
+            "TASK: Synthesize a single best answer to the user question using the candidate solutions.",
+            "You must produce a correct, concise solution. If solutions disagree, resolve the disagreement.",
+            "Return the final answer only (no meta commentary about the models).",
+            "",
+            "USER QUESTION:",
+            question.strip(),
+            "",
+            "CANDIDATE ANSWERS:",
+        ]
+        for a in answers:
+            model = (a.get("model") or "").strip() if isinstance(a, dict) else ""
+            text = (a.get("text") or "").strip() if isinstance(a, dict) else ""
+            if not text:
+                continue
+            parts.append(f"--- {model} ---")
+            parts.append(text)
+            parts.append("")
+        return "\n".join(parts).strip()
+
+    def gen():
+        threads = [Thread(target=producer, args=(m,), daemon=True) for m in models]
+        for t in threads:
+            t.start()
+
+        ended = 0
+        while ended < len(models):
+            event, data = q.get()
+            yield _sse(event, data)
+            if event == "end" and data.get("stage") == "answer":
+                ended += 1
+
+        for t in threads:
+            t.join(timeout=0.2)
+
+        answers = [answers_by_model.get(m, {"model": m, "ok": False, "error": "missing"}) for m in models]
+        ok_answers = [a for a in answers if a.get("ok") is True]
+
+        # Final consolidation
+        yield _sse("start", {"model": "math_council_final", "stage": "final", "synthModel": final_model})
+
+        if len(ok_answers) < 1:
+            yield _sse("token", {"model": "math_council_final", "stage": "final", "token": "No model responses available."})
+            yield _sse("end", {"model": "math_council_final", "stage": "final", "ok": False, "error": "No model responses available"})
+            return
+
+        if fast_final:
+            best = max(ok_answers, key=lambda a: len((a.get("text") or "")))
+            best_text = (best.get("text") or "").strip()
+            yield _sse("token", {"model": "math_council_final", "stage": "final", "token": best_text})
+            yield _sse("end", {"model": "math_council_final", "stage": "final", "ok": True, "reason": "fastFinal enabled; returning longest answer"})
+            return
+
+        final_prompt = _build_math_final_prompt(prompt_for_deliberation, ok_answers)
+        full_final = ""
+        last_done_obj: dict | None = None
+        try:
+            for obj in _ollama_stream(final_model, final_prompt, options={"num_predict": 512}):
+                if obj.get("done") is True:
+                    last_done_obj = obj
+                    break
+                chunk = obj.get("response") or ""
+                if not isinstance(chunk, str) or not chunk:
+                    continue
+                full_final += chunk
+                yield _sse("token", {"model": "math_council_final", "stage": "final", "token": chunk})
+
+            yield _sse(
+                "end",
+                {
+                    "model": "math_council_final",
+                    "stage": "final",
+                    "ok": True,
+                    "metrics": {
+                        "evalCount": (last_done_obj or {}).get("eval_count"),
+                        "totalDurationNs": (last_done_obj or {}).get("total_duration"),
+                        "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
+                    },
+                },
+            )
+        except Exception:
+            best = max(ok_answers, key=lambda a: len((a.get("text") or "")))
+            best_text = (best.get("text") or "").strip()
+            if best_text:
+                yield _sse("token", {"model": "math_council_final", "stage": "final", "token": best_text})
+            yield _sse(
+                "end",
+                {
+                    "model": "math_council_final",
+                    "stage": "final",
+                    "ok": True,
+                    "reason": "Final synthesis failed; returning best initial answer",
+                },
+            )
 
     resp = StreamingHttpResponse(gen(), content_type="text/event-stream")
     resp["Cache-Control"] = "no-cache"

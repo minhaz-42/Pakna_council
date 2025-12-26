@@ -1,5 +1,7 @@
 export type CouncilMode = "research" | "council" | "custom";
 
+export type CouncilType = "general" | "math";
+
 export type ModelStatus = "idle" | "processing" | "completed" | "error";
 
 export type Verdict = "unmarked" | "correct" | "wrong";

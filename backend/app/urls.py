@@ -14,6 +14,10 @@ urlpatterns = [
     path("api/council/stream/start/", views.council_stream_start, name="council-stream-start"),
     path("api/council/stream/", views.council_stream, name="council-stream"),
 
+    path("api/math-council/models/", views.math_council_models, name="math-council-models"),
+    path("api/math-council/stream/start/", views.math_council_stream_start, name="math-council-stream-start"),
+    path("api/math-council/stream/", views.math_council_stream, name="math-council-stream"),
+
     path("api/image/health/", views.image_health, name="image-health"),
     path("api/image/generate/start/", views.image_generate_start, name="image-generate-start"),
     path("api/image/generate/stream/", views.image_generate_stream, name="image-generate-stream"),

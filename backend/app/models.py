@@ -76,6 +76,7 @@ class StreamRequest(models.Model):
     class Kind(models.TextChoices):
         CHAT = "chat", "Chat"
         COUNCIL = "council", "Council"
+        MATH_COUNCIL = "math_council", "Math Council"
         IMAGE = "image", "Image"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
