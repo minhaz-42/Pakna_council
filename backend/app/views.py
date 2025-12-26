@@ -1,13 +1,16 @@
 from pathlib import Path
 import os
 import json
+import socket
+import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from queue import Empty, Queue
-from threading import Thread
+from threading import Lock, Thread
 
 from django.conf import settings
 from django.http import FileResponse, Http404, JsonResponse, StreamingHttpResponse
@@ -24,6 +27,305 @@ OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 IMAGE_GEN_BACKEND = os.getenv("PAKNA_IMAGE_GEN_BACKEND", "a1111").strip().lower()  # a1111|disabled
 A1111_BASE_URL = os.getenv("PAKNA_A1111_BASE_URL", "http://127.0.0.1:7860").strip()
 
+# Optional: auto-start Automatic1111 when needed.
+# Autostart is enabled when explicitly turned on, OR when a local webui install is discoverable.
+# Users can explicitly disable it with PAKNA_A1111_AUTOSTART=0/false/off.
+_AUTOSTART_RAW = os.getenv("PAKNA_A1111_AUTOSTART", "").strip().lower()
+_AUTOSTART_EXPLICIT: bool | None
+if _AUTOSTART_RAW in {"1", "true", "yes", "on"}:
+    _AUTOSTART_EXPLICIT = True
+elif _AUTOSTART_RAW in {"0", "false", "no", "off"}:
+    _AUTOSTART_EXPLICIT = False
+else:
+    _AUTOSTART_EXPLICIT = None
+A1111_WEBUI_DIR = os.getenv("PAKNA_A1111_WEBUI_DIR", "").strip()
+A1111_START_ARGS_RAW = os.getenv("PAKNA_A1111_START_ARGS", "--api").strip() or "--api"
+A1111_START_WAIT_S = float(os.getenv("PAKNA_A1111_START_WAIT_S", "30").strip() or "30")
+_A1111_LOG_FILE = os.getenv("PAKNA_A1111_LOG_FILE", "").strip()
+
+_DEFAULT_A1111_LOG_FILE = str(Path(__file__).resolve().parents[1] / "a1111.log")
+
+_DISCOVERED_A1111_WEBUI_DIR = None if _AUTOSTART_EXPLICIT is False else None
+if _AUTOSTART_EXPLICIT is not False:
+    try:
+        _DISCOVERED_A1111_WEBUI_DIR = None
+        # Discover at import time so we can decide whether autostart should be enabled by default.
+        # This is cheap (a few os.path checks) and makes health diagnostics deterministic.
+        _DISCOVERED_A1111_WEBUI_DIR = None  # set below after function definition is available
+    except Exception:
+        _DISCOVERED_A1111_WEBUI_DIR = None
+
+
+def _a1111_autostart_enabled() -> bool:
+    if _AUTOSTART_EXPLICIT is False:
+        return False
+    if _AUTOSTART_EXPLICIT is True:
+        return True
+    # Default behavior when unset: enable if a webui dir is configured or discoverable.
+    return bool(A1111_WEBUI_DIR or _discover_a1111_webui_dir())
+
+_A1111_PROC: subprocess.Popen | None = None
+_A1111_START_LOCK = Lock()
+_A1111_LAST_START_ERROR: str | None = None
+
+
+def _a1111_is_local_url(url: str) -> bool:
+    try:
+        u = urllib.parse.urlparse(url)
+        host = (u.hostname or "").strip().lower()
+        return host in {"127.0.0.1", "localhost"}
+    except Exception:
+        return False
+
+
+def _a1111_autostart_status() -> dict:
+    """Return autostart configuration + why it is (not) available."""
+    enabled = bool(_a1111_autostart_enabled())
+    url = A1111_BASE_URL
+    local = _a1111_is_local_url(url)
+    configured_dir = bool(A1111_WEBUI_DIR)
+    discovered_dir = _discover_a1111_webui_dir()
+    has_dir = configured_dir or bool(discovered_dir)
+
+    reason = "ok"
+    hint = ""
+    if not enabled:
+        reason = "disabled"
+        hint = "Enable autostart with PAKNA_A1111_AUTOSTART=1 or set PAKNA_A1111_WEBUI_DIR"
+    elif IMAGE_GEN_BACKEND != "a1111":
+        reason = "backend_not_a1111"
+    elif not local:
+        reason = "non_local_url"
+        hint = "Autostart only works for localhost/127.0.0.1 A1111_BASE_URL"
+    elif not has_dir:
+        reason = "missing_webui_dir"
+        hint = "Set PAKNA_A1111_WEBUI_DIR to your stable-diffusion-webui folder"
+
+    return {
+        "enabled": enabled,
+        "reason": reason,
+        "hint": hint,
+        "localUrl": local,
+        "baseUrl": url,
+        "configuredWebuiDir": A1111_WEBUI_DIR or "",
+        "discoveredWebuiDir": discovered_dir or "",
+        "waitSeconds": A1111_START_WAIT_S,
+        "logFile": _A1111_LOG_FILE or _DEFAULT_A1111_LOG_FILE,
+    }
+
+
+def _discover_a1111_webui_dir() -> str | None:
+    """Try common install paths for stable-diffusion-webui."""
+    candidates = [
+        os.path.expanduser("~/stable-diffusion-webui"),
+        os.path.expanduser("~/Desktop/stable-diffusion-webui"),
+        os.path.expanduser("~/Documents/stable-diffusion-webui"),
+        os.path.expanduser("~/Downloads/stable-diffusion-webui"),
+    ]
+    for p in candidates:
+        try:
+            if not os.path.isdir(p):
+                continue
+            if os.path.exists(os.path.join(p, "webui.sh")) or os.path.exists(os.path.join(p, "webui.bat")):
+                return p
+        except Exception:
+            continue
+    return None
+
+
+def _maybe_autostart_a1111() -> dict:
+    """Best-effort launcher for Automatic1111.
+
+    This is optional and only works when A1111 is installed locally and
+    PAKNA_A1111_WEBUI_DIR points to its folder.
+    """
+    global _A1111_PROC, _A1111_LAST_START_ERROR
+
+    if not _a1111_autostart_enabled():
+        return {"enabled": False, "started": False}
+    if IMAGE_GEN_BACKEND != "a1111":
+        return {"enabled": True, "started": False, "reason": "backend_not_a1111"}
+    if not _a1111_is_local_url(A1111_BASE_URL):
+        return {"enabled": True, "started": False, "reason": "non_local_url"}
+    webui_dir = A1111_WEBUI_DIR
+    if not webui_dir:
+        webui_dir = _discover_a1111_webui_dir() or ""
+    if not webui_dir:
+        return {
+            "enabled": True,
+            "started": False,
+            "reason": "missing_webui_dir",
+            "hint": "Set PAKNA_A1111_WEBUI_DIR to your stable-diffusion-webui folder",
+        }
+
+    with _A1111_START_LOCK:
+        if _A1111_PROC is not None and _A1111_PROC.poll() is None:
+            return {"enabled": True, "started": False, "running": True}
+
+        webui_sh = os.path.join(webui_dir, "webui.sh")
+        webui_bat = os.path.join(webui_dir, "webui.bat")
+        cmd: list[str]
+
+        if os.path.exists(webui_sh):
+            # Use bash to avoid relying on executable bit.
+            cmd = ["bash", "webui.sh"]
+        elif os.path.exists(webui_bat):
+            cmd = [webui_bat]
+        else:
+            _A1111_LAST_START_ERROR = "Could not find webui.sh or webui.bat in the configured webui dir"
+            return {"enabled": True, "started": False, "error": _A1111_LAST_START_ERROR, "webuiDir": webui_dir}
+
+        # Ensure API is enabled.
+        args = [a for a in A1111_START_ARGS_RAW.split() if a.strip()]
+        if "--api" not in args:
+            args = ["--api", *args]
+
+        try:
+            _A1111_LAST_START_ERROR = None
+
+            # Important: don't inherit the Django/Poetry/venv context.
+            # A1111's webui.sh will refuse to create its own venv if VIRTUAL_ENV is set,
+            # and that can force it onto an incompatible Python.
+            child_env = dict(os.environ)
+            for k in ["VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH"]:
+                child_env.pop(k, None)
+
+            # Prefer a known-compatible Python if available. webui.sh defaults to python3.10
+            # and then falls back to python3, which may be too new on some systems.
+            python_cmd_override = os.getenv("PAKNA_A1111_PYTHON_CMD", "").strip()
+            if not python_cmd_override:
+                for cand in ["python3.11", "python3.10", "python3.12", "python3"]:
+                    if shutil.which(cand):
+                        python_cmd_override = cand
+                        break
+            if python_cmd_override:
+                # webui.sh reads this as a normal shell variable (inherited from env).
+                child_env["python_cmd"] = python_cmd_override
+
+            stdout = subprocess.DEVNULL
+            stderr = subprocess.DEVNULL
+            log_path = _A1111_LOG_FILE
+            if not log_path:
+                log_path = _DEFAULT_A1111_LOG_FILE
+            try:
+                log_fh = open(log_path, "ab", buffering=0)
+                stdout = log_fh
+                stderr = log_fh
+            except Exception:
+                log_fh = None
+
+            _A1111_PROC = subprocess.Popen(
+                [*cmd, *args],
+                cwd=webui_dir,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
+                env=child_env,
+            )
+            return {
+                "enabled": True,
+                "started": True,
+                "pid": _A1111_PROC.pid,
+                "webuiDir": webui_dir,
+                "logFile": log_path,
+                **({"pythonCmd": python_cmd_override} if python_cmd_override else {}),
+            }
+        except Exception as exc:
+            _A1111_LAST_START_ERROR = str(exc)
+            return {"enabled": True, "started": False, "error": _A1111_LAST_START_ERROR}
+
+# Prompt compression: turn (vision summary + council final) into a short, concrete SD prompt.
+# Defaults to a small local model from the repo's default set.
+IMAGE_PROMPT_COMPRESS_ENABLED = os.getenv("PAKNA_IMAGE_PROMPT_COMPRESS", "1").strip().lower() not in {"0", "false", "no", "off"}
+IMAGE_PROMPT_COMPRESS_MODEL = os.getenv("PAKNA_IMAGE_PROMPT_COMPRESS_MODEL", "tinyllama:1.1b").strip() or "tinyllama:1.1b"
+
+
+def _normalize_image_preset(preset: object) -> str:
+    p = (preset or "").strip().lower() if isinstance(preset, str) else ""
+    if p in {"quality", "hq", "high"}:
+        return "quality"
+    return "fast"
+
+
+def _image_preset_defaults(preset: str) -> dict:
+    # Conservative defaults optimized for SDXL Turbo/Lightning style setups:
+    # low steps, low-ish cfg, Euler sampler, square resolution.
+    if preset == "quality":
+        return {
+            "steps": 20,
+            "cfgScale": 4.5,
+            "samplerName": "Euler",
+            "width": 768,
+            "height": 768,
+            "timeoutMs": 600_000,
+        }
+
+    return {
+        "steps": 5,
+        "cfgScale": 1.5,
+        "samplerName": "Euler",
+        "width": 512,
+        "height": 512,
+        "timeoutMs": 600_000,
+    }
+
+
+def _compress_sd_prompt_via_ollama(
+    *,
+    vision_summary: str | None,
+    final_answer: str | None,
+    model_tag: str | None = None,
+) -> str | None:
+    """Use a small Ollama model to compress text into a short, concrete SD prompt.
+
+    Target: ~15–30 words, visual nouns, camera/lighting, no abstract reasoning.
+    Returns None on failure.
+    """
+    if not IMAGE_PROMPT_COMPRESS_ENABLED:
+        return None
+
+    vs = (vision_summary or "").strip()
+    fa = (final_answer or "").strip()
+    if not vs and not fa:
+        return None
+
+    model = (model_tag or "").strip() or IMAGE_PROMPT_COMPRESS_MODEL
+
+    instruction = (
+        "You write Stable Diffusion prompts.\n"
+        "Task: convert the input into ONE short, concrete, highly visual prompt.\n"
+        "Rules:\n"
+        "- Output ONLY the prompt (no markdown, no quotes, no bullet points).\n"
+        "- 15 to 30 words total.\n"
+        "- Use concrete nouns and adjectives (scene, subject, setting).\n"
+        "- Include camera/shot + lighting (e.g., wide shot, close-up, cinematic lighting).\n"
+        "- Avoid abstract words like: represent, symbolizes, suggests, concept, metaphor, narrative.\n"
+        "- No safety/policy text.\n\n"
+        f"VISION_SUMMARY:\n{vs}\n\n"
+        f"COUNCIL_FINAL_ANSWER:\n{fa}\n"
+    )
+
+    # Keep this snappy; image generation should not hang on prompt compression.
+    out = _ollama_generate_safe(model=model, prompt=instruction, options={"num_predict": 80}, timeout_s=12)
+    if out.get("ok") is not True:
+        return None
+
+    text = (out.get("text") or "").strip()
+    if not text:
+        return None
+    # Normalize and enforce length.
+    text = " ".join(text.split())
+    if text.lower().startswith("prompt:"):
+        text = text.split(":", 1)[1].strip()
+    if (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
+        text = text[1:-1].strip()
+    words = [w for w in text.split() if w.strip()]
+    if len(words) < 8:
+        return None
+    if len(words) > 30:
+        words = words[:30]
+    return " ".join(words).strip() or None
+
 # Optional mapping from UI model tags to A1111 checkpoint names.
 # Example: export PAKNA_IMAGE_MODEL_MAP='{"stable-diffusion:xl":"sd_xl_base_1.0.safetensors"}'
 _IMAGE_MODEL_MAP_RAW = os.getenv("PAKNA_IMAGE_MODEL_MAP", "").strip()
@@ -31,6 +333,35 @@ try:
     IMAGE_MODEL_MAP = json.loads(_IMAGE_MODEL_MAP_RAW) if _IMAGE_MODEL_MAP_RAW else {}
 except Exception:
     IMAGE_MODEL_MAP = {}
+
+
+def _build_sd_prompt_from_vision_and_final(vision_summary: str | None, final_answer: str | None) -> str:
+    """Best-effort conversion from (vision summary + council final) to a short, visual SD prompt.
+
+    This is intentionally deterministic (no extra model calls) so the "camera → council → image"
+    chain doesn't add more Ollama latency.
+    """
+
+    def _clean(s: str) -> str:
+        out = " ".join((s or "").split())
+        return out.strip()
+
+    vs = _clean(vision_summary or "")
+    fa = _clean(final_answer or "")
+
+    # Keep the prompt short and visual; avoid long policy/explanation content.
+    chunks: list[str] = []
+    if vs:
+        chunks.append(vs)
+    if fa:
+        chunks.append(fa)
+
+    base = _clean(" ".join(chunks))
+    if not base:
+        return "A realistic photo of the scene, cinematic lighting, high detail"
+
+    # Truncate aggressively to keep A1111 prompt sizes reasonable.
+    return base[:420]
 
 
 def _http_get_json(url: str, timeout_s: int = 30) -> dict:
@@ -78,6 +409,153 @@ def _a1111_checkpoint_from_ui_model(ui_model: str) -> str | None:
     return tag
 
 
+def _classify_url_error(exc: Exception) -> dict:
+    """Normalize urllib/socket errors into a readable shape for API clients."""
+    # urllib wraps a lot of OS/network errors in URLError.
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body_txt = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            body_txt = ""
+        return {
+            "kind": "http_error",
+            "message": f"HTTP {exc.code}",
+            "details": body_txt.strip()[:2000],
+        }
+
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        # Often: ConnectionRefusedError / socket.timeout
+        if isinstance(reason, ConnectionRefusedError):
+            return {
+                "kind": "connection_refused",
+                "message": "Connection refused",
+                "details": str(reason),
+            }
+        if isinstance(reason, socket.timeout):
+            return {
+                "kind": "timeout",
+                "message": "Timed out",
+                "details": str(reason),
+            }
+        msg = str(reason) if reason is not None else str(exc)
+        low = msg.lower()
+        if "timed out" in low:
+            kind = "timeout"
+        elif "refused" in low or "errno 61" in low or "errno 111" in low:
+            kind = "connection_refused"
+        else:
+            kind = "unreachable"
+        return {
+            "kind": kind,
+            "message": "Backend unreachable" if kind != "timeout" else "Timed out",
+            "details": msg,
+        }
+
+    if isinstance(exc, socket.timeout):
+        return {"kind": "timeout", "message": "Timed out", "details": str(exc)}
+
+    if isinstance(exc, TimeoutError):
+        return {"kind": "timeout", "message": "Timed out", "details": str(exc)}
+
+    return {"kind": "error", "message": "Error", "details": str(exc)}
+
+
+def _a1111_health_check(timeout_s: float = 2.5) -> dict:
+    """Check whether the configured image backend is reachable.
+
+    We intentionally probe a simple GET endpoint (samplers) which should exist when
+    Automatic1111 is started with API enabled.
+    """
+    global _A1111_LAST_START_ERROR
+    backend = IMAGE_GEN_BACKEND
+    url = A1111_BASE_URL
+
+    if backend == "disabled":
+        return {
+            "ok": False,
+            "status": "down",
+            "backend": backend,
+            "url": url,
+            "error": "Image generation is disabled on the server",
+        }
+
+    if backend != "a1111":
+        return {
+            "ok": False,
+            "status": "down",
+            "backend": backend,
+            "url": url,
+            "error": f"Unsupported image backend: {backend}",
+        }
+
+    try:
+        data = _http_get_json(f"{url}/sdapi/v1/samplers", timeout_s=int(max(1, timeout_s)))
+        # A1111 returns a list for samplers.
+        if isinstance(data, dict) and data:
+            # Some proxies may wrap; still count as OK.
+            return {"ok": True, "status": "ok", "backend": backend, "url": url}
+        # If json parsing forced dict, fall back to another endpoint.
+        _http_get_json(f"{url}/sdapi/v1/options", timeout_s=int(max(1, timeout_s)))
+        return {"ok": True, "status": "ok", "backend": backend, "url": url}
+    except Exception as exc:
+        # Always include autostart diagnostics.
+        auto_status = _a1111_autostart_status()
+
+        # If enabled, try to start A1111 then re-check.
+        auto = _maybe_autostart_a1111() if auto_status.get("enabled") else {"enabled": False, "started": False}
+        if auto_status.get("enabled") and auto.get("started"):
+            # Poll until up (A1111 can take a while to load models).
+            deadline = time.time() + max(0.0, float(A1111_START_WAIT_S))
+            last_exc: Exception | None = None
+            while time.time() < deadline:
+                try:
+                    _http_get_json(f"{url}/sdapi/v1/samplers", timeout_s=int(max(1, timeout_s)))
+                    return {
+                        "ok": True,
+                        "status": "ok",
+                        "backend": backend,
+                        "url": url,
+                        "autostart": {**auto_status, **(auto if isinstance(auto, dict) else {})},
+                    }
+                except Exception as e:
+                    last_exc = e
+                    time.sleep(1.0)
+
+            # Timed out waiting.
+            if last_exc is not None:
+                _A1111_LAST_START_ERROR = f"Started A1111 but API did not become ready within {A1111_START_WAIT_S:.0f}s"
+
+            # If we launched A1111 but it isn't ready yet, return a clearer message than
+            # raw connection errors (first run often installs dependencies).
+            return {
+                "ok": False,
+                "status": "starting",
+                "backend": backend,
+                "url": url,
+                "error": "Starting Automatic1111",
+                "details": "A1111 was launched but the API is not ready yet. Check the log file for install/runtime errors.",
+                "hint": f"Open the log at {(_A1111_LOG_FILE or _DEFAULT_A1111_LOG_FILE)}. If this is first run, installation can take a few minutes. You can increase PAKNA_A1111_START_WAIT_S.",
+                "autostart": {**auto_status, **(auto if isinstance(auto, dict) else {})},
+                **({"autostartError": _A1111_LAST_START_ERROR} if _A1111_LAST_START_ERROR else {}),
+            }
+
+        info = _classify_url_error(exc)
+        hint = "Start Automatic1111 with API enabled (webui --api) and ensure it's reachable"
+        return {
+            "ok": False,
+            "status": "down",
+            "backend": backend,
+            "url": url,
+            "error": info.get("message") or "Image backend unreachable",
+            "details": info.get("details"),
+            "kind": info.get("kind"),
+            "hint": f"{hint} on {url}",
+            "autostart": {**auto_status, **(auto if isinstance(auto, dict) else {})},
+            **({"autostartError": _A1111_LAST_START_ERROR} if _A1111_LAST_START_ERROR else {}),
+        }
+
+
 def _extract_image_progress(obj: dict) -> dict | None:
     """Normalize progress payloads for SSE.
 
@@ -118,6 +596,36 @@ def _start_image_generation_thread(
 
         try:
             emit("start", {"model": model})
+
+            # Fail fast if the backend is down. This is a second line of defense in case
+            # the backend goes down between /start/ and /stream/.
+            hc = _a1111_health_check(timeout_s=2.5)
+            if hc.get("ok") is not True:
+                emit(
+                    "image_error",
+                    {
+                        "model": model,
+                        "error": hc.get("error") or "Image backend unreachable",
+                        "hint": hc.get("hint")
+                        or f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}",
+                        "details": (hc.get("details") or "")[:2000],
+                        **({"autostart": hc.get("autostart")} if isinstance(hc.get("autostart"), dict) else {}),
+                        **(
+                            {"autostartError": hc.get("autostartError")}
+                            if isinstance(hc.get("autostartError"), str) and hc.get("autostartError")
+                            else {}
+                        ),
+                    },
+                )
+                emit(
+                    "end",
+                    {
+                        "model": model,
+                        "ok": False,
+                        "error": hc.get("error") or "Image backend unreachable",
+                    },
+                )
+                return
 
             if IMAGE_GEN_BACKEND == "disabled":
                 raise RuntimeError("Image generation is disabled on the server")
@@ -216,37 +724,22 @@ def _start_image_generation_thread(
                     "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
                 },
             )
-        except urllib.error.HTTPError as exc:
-            try:
-                body_txt = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                body_txt = ""
-            emit(
-                "image_error",
-                {
-                    "model": model,
-                    "error": f"HTTP {exc.code}",
-                    "details": body_txt.strip()[:2000],
-                },
-            )
-            emit("end", {"model": model, "ok": False})
-        except urllib.error.URLError as exc:
-            emit(
-                "image_error",
-                {
-                    "model": model,
-                    "error": "Image backend unreachable",
-                    "hint": "Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on http://127.0.0.1:7860",
-                    "details": str(exc),
-                },
-            )
-            emit("end", {"model": model, "ok": False})
-        except TimeoutError as exc:
-            emit("image_error", {"model": model, "error": str(exc)})
-            emit("end", {"model": model, "ok": False})
         except Exception as exc:
-            emit("image_error", {"model": model, "error": "Image generation failed", "details": str(exc)})
-            emit("end", {"model": model, "ok": False})
+            info = _classify_url_error(exc)
+            err = info.get("message") or "Image generation failed"
+            hint = None
+            if info.get("kind") in {"connection_refused", "unreachable", "timeout"}:
+                hint = f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}"
+            emit(
+                "image_error",
+                {
+                    "model": model,
+                    "error": err,
+                    "details": (info.get("details") or "")[:2000],
+                    **({"hint": hint} if hint else {}),
+                },
+            )
+            emit("end", {"model": model, "ok": False, "error": err})
         finally:
             q.put(None)
 
@@ -258,6 +751,7 @@ def _ollama_generate(
     prompt: str,
     options: dict | None = None,
     images_b64: list[str] | None = None,
+    timeout_s: int = 600,
 ) -> dict:
     url = f"{OLLAMA_BASE_URL}/api/generate"
     payload = {
@@ -278,7 +772,7 @@ def _ollama_generate(
         method="POST",
     )
 
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw)
 
@@ -288,6 +782,7 @@ def _ollama_stream(
     prompt: str,
     options: dict | None = None,
     images_b64: list[str] | None = None,
+    timeout_s: int = 600,
 ):
     """Stream JSON-lines responses from Ollama /api/generate with stream=true."""
 
@@ -310,7 +805,7 @@ def _ollama_stream(
         method="POST",
     )
 
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
@@ -724,10 +1219,17 @@ def _ollama_generate_safe(
     prompt: str,
     options: dict | None = None,
     images_b64: list[str] | None = None,
+    timeout_s: int = 600,
 ) -> dict:
     start = time.perf_counter()
     try:
-        out = _ollama_generate(model=model, prompt=prompt, options=options, images_b64=images_b64)
+        out = _ollama_generate(
+            model=model,
+            prompt=prompt,
+            options=options,
+            images_b64=images_b64,
+            timeout_s=timeout_s,
+        )
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return {
             "model": model,
@@ -931,6 +1433,14 @@ def chat(request):
         return JsonResponse({"error": "Invalid JSON"}, status=400)
 
     prompt, image_data_url = _extract_text_and_image_from_body(body)
+
+    vision_summary = body.get("visionSummary")
+    vision_summary = vision_summary.strip() if isinstance(vision_summary, str) and vision_summary.strip() else None
+
+    auto_image = body.get("autoImage")
+    if auto_image is not None and not isinstance(auto_image, dict):
+        return JsonResponse({"error": "autoImage must be an object"}, status=400)
+
     history = body.get("history")
     models = body.get("models")
     if isinstance(models, str):
@@ -1076,6 +1586,7 @@ def chat_stream(request):
     payload = sr.payload if isinstance(sr.payload, dict) else {}
     model = (payload.get("model") or "").strip()
     prompt = (payload.get("prompt") or "").strip()
+    preflight_error = payload.get("__preflightError") if isinstance(payload.get("__preflightError"), dict) else None
     history = payload.get("history")
     image_data_url = payload.get("image")
     images_data_urls = payload.get("images")
@@ -1186,6 +1697,14 @@ def council_stream_start(request):
         return JsonResponse({"error": "Invalid JSON"}, status=400)
 
     prompt, image_data_url = _extract_text_and_image_from_body(body)
+
+    vision_summary = body.get("visionSummary")
+    vision_summary = vision_summary.strip() if isinstance(vision_summary, str) and vision_summary.strip() else None
+
+    auto_image = body.get("autoImage")
+    if auto_image is not None and not isinstance(auto_image, dict):
+        return JsonResponse({"error": "autoImage must be an object"}, status=400)
+
     history = body.get("history")
     models = body.get("models")
     if isinstance(models, str):
@@ -1228,6 +1747,8 @@ def council_stream_start(request):
             "history": history,
             "models": models,
             "image": image_data_url,
+            "visionSummary": vision_summary,
+            "autoImage": auto_image,
             "councilRunId": str(council_run.id),
             "rag": rag,
             "web": web,
@@ -1257,10 +1778,66 @@ def council_stream(request):
     history = payload.get("history")
     models = payload.get("models")
     image_data_url = payload.get("image")
+    vision_summary = payload.get("visionSummary")
+    vision_summary = vision_summary.strip() if isinstance(vision_summary, str) and vision_summary.strip() else None
+    auto_image = payload.get("autoImage") if isinstance(payload.get("autoImage"), dict) else None
     council_run_id = payload.get("councilRunId")
     rag = payload.get("rag")
     web = payload.get("web")
     fast_final = bool(payload.get("fastFinal"))
+
+    def _maybe_create_auto_image_stream(final_text: str) -> dict | None:
+        """Create an image StreamRequest after the council final is complete.
+
+        The image generation SSE remains a separate stream; we coordinate by returning
+        the image stream id on the council "final" end event.
+        """
+
+        if not auto_image:
+            return None
+        if not bool(auto_image.get("enabled")):
+            return None
+
+        model = auto_image.get("model")
+        model = model.strip() if isinstance(model, str) else ""
+        if not model:
+            model = "stable-diffusion:latest"
+
+        preset = _normalize_image_preset(auto_image.get("preset") or ("quality" if auto_image.get("quality") else None))
+        preset_defaults = _image_preset_defaults(preset)
+
+        # Fast, deterministic fallback prompt (compression happens later in the image stream).
+        prompt_img = _build_sd_prompt_from_vision_and_final(vision_summary, final_text).strip()
+        if not prompt_img:
+            return None
+
+        stream = StreamRequest.objects.create(
+            kind=StreamRequest.Kind.IMAGE,
+            payload={
+                "model": model,
+                "prompt": prompt_img,
+                "promptContext": {
+                    "visionSummary": vision_summary,
+                    "finalAnswer": final_text,
+                },
+                "preset": preset,
+                "numImages": 1,
+                "steps": int(preset_defaults.get("steps")) if isinstance(preset_defaults.get("steps"), int) else None,
+                "width": int(preset_defaults.get("width")) if isinstance(preset_defaults.get("width"), int) else None,
+                "height": int(preset_defaults.get("height")) if isinstance(preset_defaults.get("height"), int) else None,
+                "cfgScale": float(preset_defaults.get("cfgScale"))
+                if isinstance(preset_defaults.get("cfgScale"), (int, float))
+                else None,
+                "samplerName": preset_defaults.get("samplerName")
+                if isinstance(preset_defaults.get("samplerName"), str)
+                else None,
+                "timeoutMs": int(preset_defaults.get("timeoutMs"))
+                if isinstance(preset_defaults.get("timeoutMs"), int)
+                else 600_000,
+            },
+        )
+
+        return {"imageStreamId": str(stream.id), "imageModel": model}
 
     if not isinstance(models, list) or not models:
         return JsonResponse({"error": "invalid stream payload"}, status=400)
@@ -1304,6 +1881,7 @@ def council_stream(request):
                 prompt=prompt_with_context,
                 options={"num_predict": 256},
                 images_b64=images_for_model,
+                timeout_s=120 if fast_final else 600,
             ):
                 if obj.get("done") is True:
                     last_done_obj = obj
@@ -1399,7 +1977,16 @@ def council_stream(request):
             }
             yield _sse("start", {"model": "council_final", "stage": "final"})
             yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
-            yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+            auto = _maybe_create_auto_image_stream(final.get("text") or "")
+            yield _sse(
+                "end",
+                {
+                    "model": "council_final",
+                    "stage": "final",
+                    "ok": True,
+                    **(auto or {}),
+                },
+            )
         else:
             if fast_final:
                 # Fast path: pick the longest OK answer (usually more detailed) and return it
@@ -1414,7 +2001,16 @@ def council_stream(request):
                 }
                 yield _sse("start", {"model": "council_final", "stage": "final", "bestModel": best_model})
                 yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
-                yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+                auto = _maybe_create_auto_image_stream(final.get("text") or "")
+                yield _sse(
+                    "end",
+                    {
+                        "model": "council_final",
+                        "stage": "final",
+                        "ok": True,
+                        **(auto or {}),
+                    },
+                )
             else:
                 # Critiques
                 critiques_by_reviewer: dict[str, dict] = {}
@@ -1522,7 +2118,16 @@ def council_stream(request):
                             "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
                         },
                     }
-                    yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+                    auto = _maybe_create_auto_image_stream(final.get("text") or "")
+                    yield _sse(
+                        "end",
+                        {
+                            "model": "council_final",
+                            "stage": "final",
+                            "ok": True,
+                            **(auto or {}),
+                        },
+                    )
                 except Exception:
                     # Fallback to best initial answer
                     best_answer = next((a for a in ok_answers if a.get("model") == best_model), ok_answers[0])
@@ -1534,7 +2139,16 @@ def council_stream(request):
                         "reason": "Final synthesis failed; returning selected best initial answer",
                     }
                     yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
-                    yield _sse("end", {"model": "council_final", "stage": "final", "ok": True})
+                    auto = _maybe_create_auto_image_stream(final.get("text") or "")
+                    yield _sse(
+                        "end",
+                        {
+                            "model": "council_final",
+                            "stage": "final",
+                            "ok": True,
+                            **(auto or {}),
+                        },
+                    )
 
         # Persist best-effort
         if isinstance(council_run_id, str) and council_run_id:
@@ -1551,6 +2165,26 @@ def council_stream(request):
     resp["Cache-Control"] = "no-cache"
     resp["X-Accel-Buffering"] = "no"
     return resp
+
+
+def image_health(request):
+    """GET /api/image/health/ -> basic health check for the configured image backend."""
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    hc = _a1111_health_check(timeout_s=2.5)
+    return JsonResponse(
+        {
+            "status": "ok" if hc.get("ok") else "down",
+            "backend": hc.get("backend") or IMAGE_GEN_BACKEND,
+            "url": hc.get("url") or A1111_BASE_URL,
+            **({"autostart": hc.get("autostart")} if isinstance(hc.get("autostart"), dict) else {}),
+            **({"autostartError": hc.get("autostartError")} if isinstance(hc.get("autostartError"), str) else {}),
+            **({"error": hc.get("error")} if hc.get("error") else {}),
+            **({"details": hc.get("details")} if hc.get("details") else {}),
+            **({"hint": hc.get("hint")} if hc.get("hint") else {}),
+        }
+    )
 
 
 @csrf_exempt
@@ -1593,6 +2227,7 @@ def image_generate_start(request):
     height = body.get("height")
     cfg_scale = body.get("cfgScale")
     sampler_name = body.get("samplerName")
+    preset = body.get("preset")
     timeout_ms = body.get("timeoutMs")
 
     model = model.strip() if isinstance(model, str) else ""
@@ -1648,6 +2283,24 @@ def image_generate_start(request):
 
     sampler_name_val = sampler_name.strip() if isinstance(sampler_name, str) and sampler_name.strip() else None
 
+    preset_val: str | None = None
+    if isinstance(preset, str) and preset.strip():
+        preset_val = _normalize_image_preset(preset)
+
+    # If a preset is specified, use it to fill in missing tuning values.
+    if preset_val:
+        preset_defaults = _image_preset_defaults(preset_val)
+        if steps_val is None and isinstance(preset_defaults.get("steps"), int):
+            steps_val = preset_defaults["steps"]
+        if width_val is None and isinstance(preset_defaults.get("width"), int):
+            width_val = preset_defaults["width"]
+        if height_val is None and isinstance(preset_defaults.get("height"), int):
+            height_val = preset_defaults["height"]
+        if cfg_scale_val is None and isinstance(preset_defaults.get("cfgScale"), (int, float)):
+            cfg_scale_val = float(preset_defaults["cfgScale"])
+        if sampler_name_val is None and isinstance(preset_defaults.get("samplerName"), str):
+            sampler_name_val = preset_defaults["samplerName"]
+
     t_ms = 240_000
     if isinstance(timeout_ms, int):
         t_ms = timeout_ms
@@ -1659,6 +2312,28 @@ def image_generate_start(request):
         return JsonResponse({"error": "prompt is required"}, status=400)
     if not model:
         return JsonResponse({"error": "model is required"}, status=400)
+
+    # Preflight: validate the configured backend is reachable.
+    # We still return a stream id even when down so clients can receive an SSE image_error
+    # event (and council streaming won't be blocked).
+    preflight = _a1111_health_check(timeout_s=2.5)
+    preflight_error: dict | None = None
+    if preflight.get("ok") is not True:
+        preflight_error = {
+            "error": preflight.get("error") or "Image backend unreachable",
+            "details": preflight.get("details") or "",
+            "hint": preflight.get("hint")
+            or f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}",
+            "backend": preflight.get("backend"),
+            "url": preflight.get("url"),
+            "kind": preflight.get("kind"),
+            **({"autostart": preflight.get("autostart")} if isinstance(preflight.get("autostart"), dict) else {}),
+            **(
+                {"autostartError": preflight.get("autostartError")}
+                if isinstance(preflight.get("autostartError"), str) and preflight.get("autostartError")
+                else {}
+            ),
+        }
 
     stream = StreamRequest.objects.create(
         kind=StreamRequest.Kind.IMAGE,
@@ -1673,7 +2348,9 @@ def image_generate_start(request):
             "height": height_val,
             "cfgScale": cfg_scale_val,
             "samplerName": sampler_name_val,
+            "preset": preset_val,
             "timeoutMs": t_ms,
+            "__preflightError": preflight_error,
         },
     )
     return JsonResponse({"id": str(stream.id)})
@@ -1693,6 +2370,22 @@ def image_generate_stream(request):
     payload = sr.payload if isinstance(sr.payload, dict) else {}
     model = (payload.get("model") or "").strip()
     prompt = (payload.get("prompt") or "").strip()
+    preflight_error = payload.get("__preflightError") if isinstance(payload.get("__preflightError"), dict) else None
+
+    preset = payload.get("preset")
+    preset_val = _normalize_image_preset(preset) if isinstance(preset, str) and preset.strip() else None
+
+    prompt_ctx = payload.get("promptContext") if isinstance(payload.get("promptContext"), dict) else None
+    if prompt_ctx:
+        vs = prompt_ctx.get("visionSummary") if isinstance(prompt_ctx.get("visionSummary"), str) else None
+        fa = prompt_ctx.get("finalAnswer") if isinstance(prompt_ctx.get("finalAnswer"), str) else None
+
+        # Best-effort compression; on failure, keep the deterministic fallback prompt.
+        compressed = _compress_sd_prompt_via_ollama(vision_summary=vs, final_answer=fa)
+        if compressed:
+            prompt = compressed
+        elif not prompt:
+            prompt = _build_sd_prompt_from_vision_and_final(vs, fa).strip()
     negative_prompt = payload.get("negativePrompt")
     negative_prompt = negative_prompt.strip() if isinstance(negative_prompt, str) and negative_prompt.strip() else None
     seed = payload.get("seed")
@@ -1727,8 +2420,97 @@ def image_generate_stream(request):
     t_ms = int(timeout_ms) if isinstance(timeout_ms, int) else 240_000
     t_ms = max(10_000, min(600_000, t_ms))
 
+    # Apply preset defaults for any missing tuning values.
+    if preset_val:
+        preset_defaults = _image_preset_defaults(preset_val)
+        if steps_val is None and isinstance(preset_defaults.get("steps"), int):
+            steps_val = preset_defaults["steps"]
+        if width_val is None and isinstance(preset_defaults.get("width"), int):
+            width_val = preset_defaults["width"]
+        if height_val is None and isinstance(preset_defaults.get("height"), int):
+            height_val = preset_defaults["height"]
+        if cfg_scale_val is None and isinstance(preset_defaults.get("cfgScale"), (int, float)):
+            cfg_scale_val = float(preset_defaults["cfgScale"])
+        if sampler_name_val is None and isinstance(preset_defaults.get("samplerName"), str):
+            sampler_name_val = preset_defaults["samplerName"]
+        if timeout_ms is None and isinstance(preset_defaults.get("timeoutMs"), int):
+            t_ms = max(10_000, min(600_000, int(preset_defaults["timeoutMs"])))
+
     if not model or not prompt:
         return JsonResponse({"error": "invalid stream payload"}, status=400)
+
+    # If we already know the backend is down, fail fast with a clear SSE error.
+    if preflight_error:
+        def gen_preflight():
+            yield _sse("start", {"model": model})
+            yield _sse(
+                "image_error",
+                {
+                    "model": model,
+                    "error": preflight_error.get("error") or "Image backend unreachable",
+                    "details": (preflight_error.get("details") or "")[:2000],
+                    "hint": preflight_error.get("hint") or "",
+                    **(
+                        {"autostart": preflight_error.get("autostart")}
+                        if isinstance(preflight_error.get("autostart"), dict)
+                        else {}
+                    ),
+                    **(
+                        {"autostartError": preflight_error.get("autostartError")}
+                        if isinstance(preflight_error.get("autostartError"), str)
+                        and preflight_error.get("autostartError")
+                        else {}
+                    ),
+                },
+            )
+            yield _sse(
+                "end",
+                {
+                    "model": model,
+                    "ok": False,
+                    "error": preflight_error.get("error") or "Image backend unreachable",
+                },
+            )
+
+        resp = StreamingHttpResponse(gen_preflight(), content_type="text/event-stream")
+        resp["Cache-Control"] = "no-cache"
+        resp["X-Accel-Buffering"] = "no"
+        return resp
+
+    # Re-check reachability right before starting the generation thread.
+    hc = _a1111_health_check(timeout_s=2.5)
+    if hc.get("ok") is not True:
+        def gen_down():
+            yield _sse("start", {"model": model})
+            yield _sse(
+                "image_error",
+                {
+                    "model": model,
+                    "error": hc.get("error") or "Image backend unreachable",
+                    "details": (hc.get("details") or "")[:2000],
+                    "hint": hc.get("hint")
+                    or f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}",
+                    **({"autostart": hc.get("autostart")} if isinstance(hc.get("autostart"), dict) else {}),
+                    **(
+                        {"autostartError": hc.get("autostartError")}
+                        if isinstance(hc.get("autostartError"), str) and hc.get("autostartError")
+                        else {}
+                    ),
+                },
+            )
+            yield _sse(
+                "end",
+                {
+                    "model": model,
+                    "ok": False,
+                    "error": hc.get("error") or "Image backend unreachable",
+                },
+            )
+
+        resp = StreamingHttpResponse(gen_down(), content_type="text/event-stream")
+        resp["Cache-Control"] = "no-cache"
+        resp["X-Accel-Buffering"] = "no"
+        return resp
 
     q: Queue[tuple[str, dict] | None] = Queue()
     _start_image_generation_thread(

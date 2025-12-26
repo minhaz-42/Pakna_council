@@ -1,6 +1,7 @@
 export type ImageGenerateStartRequest = {
   model: string;
   prompt: string;
+  preset?: "fast" | "quality" | string;
   negativePrompt?: string;
   seed?: number;
   numImages?: number;

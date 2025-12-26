@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useCouncilStore } from "../store/councilStore";
 import type { CouncilMode } from "../types";
 import { defaultImageModels, useImageStore } from "../stores/imageStore";
+import { useCameraStore } from "../stores/cameraStore";
 
 const modes: Array<{ id: CouncilMode; label: string }> = [
   { id: "research", label: "Research" },
@@ -29,6 +30,8 @@ export function BottomBar() {
     toggleEnabled: toggleImageMode,
     selectedModelTag: imageModelTag,
     setSelectedModelTag: setImageModelTag,
+    preset: imagePreset,
+    togglePreset: toggleImagePreset,
     generating: imageGenerating,
     progressText: imageProgressText,
     error: imageError,
@@ -51,7 +54,7 @@ export function BottomBar() {
     "Compare the snapshots to infer what movement/event triggered the motion. " +
     "If no meaningful motion is visible across the snapshots, say that clearly.";
 
-  const [cameraOn, setCameraOn] = useState(false);
+  const { enabled: cameraOn, toggleEnabled: toggleCameraOn } = useCameraStore();
   const [cameraText, setCameraText] = useState("");
   const [cameraStatus, setCameraStatus] = useState<"idle" | "watching" | "analyzing" | "error">("idle");
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -281,7 +284,11 @@ export function BottomBar() {
           if (!visionText) throw new Error("Vision model returned an empty description");
 
           // Stream the council decision into the main chat section.
-          await useCouncilStore.getState().sendCameraMotionToCouncil(visionText, councilFrameDataUrl);
+          await useCouncilStore.getState().sendCameraMotionToCouncil(visionText, councilFrameDataUrl, {
+            autoImage: imageMode
+              ? { enabled: true, model: imageModelTag, preset: imagePreset }
+              : { enabled: false },
+          });
         };
 
         tickerRef.current = window.setInterval(async () => {
@@ -379,6 +386,17 @@ export function BottomBar() {
     () => (imageMode ? "Describe an image to generate…" : mode === "council" ? "Ask the council…" : "Ask the model…"),
     [mode, imageMode]
   );
+
+  const submitComposer = () => {
+    if (imageMode) {
+      void generateImage(text);
+      setText("");
+      return;
+    }
+    sendUserMessage(text, imageDataUrl ?? undefined);
+    setText("");
+    setImageDataUrl(null);
+  };
 
   const lastUserText = useMemo(() => {
     const sessionMessages = messages.filter((m) => m.sessionId === activeSessionId);
@@ -672,6 +690,22 @@ export function BottomBar() {
             </select>
           ) : null}
 
+          {imageMode ? (
+            <button
+              className={
+                "rounded-md px-3 py-1 text-xs " +
+                (imagePreset === "quality"
+                  ? "bg-council-blue font-semibold text-white"
+                  : "border border-council-border text-council-muted hover:text-council-text")
+              }
+              onClick={toggleImagePreset}
+              type="button"
+              title="Fast uses quick defaults; Quality uses higher settings"
+            >
+              {imagePreset === "quality" ? "Quality" : "Fast"}
+            </button>
+          ) : null}
+
           <input
             ref={fileInputRef}
             type="file"
@@ -701,20 +735,18 @@ export function BottomBar() {
             </button>
           ) : null}
 
-          {!imageMode ? (
-            <button
-              className={
-                "rounded-md border px-3 py-1 text-xs " +
-                (cameraOn
-                  ? "border-council-blue bg-council-blue/20 text-white"
-                  : "border-council-border text-council-muted hover:text-council-text")
-              }
-              onClick={() => setCameraOn((v) => !v)}
-              type="button"
-            >
-              Camera
-            </button>
-          ) : null}
+          <button
+            className={
+              "rounded-md border px-3 py-1 text-xs " +
+              (cameraOn
+                ? "border-council-blue bg-council-blue/20 text-white"
+                : "border-council-border text-council-muted hover:text-council-text")
+            }
+            onClick={toggleCameraOn}
+            type="button"
+          >
+            Camera
+          </button>
           <button
             className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
             onClick={() => {
@@ -744,21 +776,23 @@ export function BottomBar() {
           className="flex items-center gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            if (imageMode) {
-              void generateImage(text);
-              setText("");
-              return;
-            }
-            sendUserMessage(text, imageDataUrl ?? undefined);
-            setText("");
-            setImageDataUrl(null);
+            submitComposer();
           }}
         >
-          <input
+          <textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter") return;
+              // Shift+Enter inserts a newline.
+              if (e.shiftKey) return;
+              // Enter submits.
+              e.preventDefault();
+              submitComposer();
+            }}
             placeholder={placeholder}
-            className="flex-1 rounded-lg border border-council-border bg-black/30 px-4 py-3 text-sm"
+            rows={1}
+            className="flex-1 resize-none rounded-lg border border-council-border bg-black/30 px-4 py-3 text-sm"
           />
           <button
             type="submit"

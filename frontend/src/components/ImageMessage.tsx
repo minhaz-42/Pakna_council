@@ -1,16 +1,18 @@
 type Props = {
   dataUrl: string;
   filename?: string;
+  title?: string;
 };
 
-export function ImageMessage({ dataUrl, filename }: Props) {
+export function ImageMessage({ dataUrl, filename, title }: Props) {
   const name = filename || `pakna-image-${Date.now()}.png`;
+  const heading = title || "Generated Image";
 
   return (
     <div className="rounded-xl border border-council-border bg-black/20 p-4">
       <div className="mb-2 flex items-center justify-between gap-3">
         <div className="text-xs font-semibold uppercase tracking-widest text-council-muted">
-          Generated Image
+          {heading}
         </div>
         <a
           href={dataUrl}
@@ -22,7 +24,7 @@ export function ImageMessage({ dataUrl, filename }: Props) {
       </div>
       <img
         src={dataUrl}
-        alt="Generated"
+        alt={heading}
         className="w-full max-w-[780px] rounded-lg border border-council-border bg-black object-contain"
       />
     </div>

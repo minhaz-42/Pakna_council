@@ -49,6 +49,7 @@ export const defaultImageModels: Array<{ id: string; label: string; tag: string 
 type ImageState = {
   enabled: boolean;
   selectedModelTag: string;
+  preset: "fast" | "quality";
   generating: boolean;
   progressText: string | null;
   error: string | null;
@@ -56,12 +57,15 @@ type ImageState = {
   setEnabled: (v: boolean) => void;
   toggleEnabled: () => void;
   setSelectedModelTag: (tag: string) => void;
+  setPreset: (preset: "fast" | "quality") => void;
+  togglePreset: () => void;
   generateImage: (prompt: string) => Promise<void>;
 };
 
 export const useImageStore = create<ImageState>((set, get) => ({
   enabled: false,
   selectedModelTag: defaultImageModels[0]?.tag ?? "flux",
+  preset: "fast",
   generating: false,
   progressText: null,
   error: null,
@@ -69,6 +73,8 @@ export const useImageStore = create<ImageState>((set, get) => ({
   setEnabled: (v) => set({ enabled: v }),
   toggleEnabled: () => set((s) => ({ enabled: !s.enabled })),
   setSelectedModelTag: (tag) => set({ selectedModelTag: tag }),
+  setPreset: (preset) => set({ preset }),
+  togglePreset: () => set((s) => ({ preset: s.preset === "quality" ? "fast" : "quality" })),
 
   generateImage: async (rawPrompt) => {
     const prompt = (rawPrompt || "").trim();
@@ -80,6 +86,7 @@ export const useImageStore = create<ImageState>((set, get) => ({
     const council = useCouncilStore.getState();
     const sessionId = council.activeSessionId;
     const modelTag = get().selectedModelTag;
+    const preset = get().preset;
 
     const userMessage: ChatMessage = {
       id: uid("m"),
@@ -142,20 +149,11 @@ export const useImageStore = create<ImageState>((set, get) => ({
       });
       set({ progressText: "Starting image generation…" });
 
-      // CPU Stable Diffusion can be very slow at default settings.
-      // Use conservative defaults that finish quickly and prove the end-to-end flow.
-      const defaultSteps = 6;
-      const defaultWidth = 384;
-      const defaultHeight = 384;
-      const defaultTimeoutMs = 600_000;
-
       const req: ImageGenerateStartRequest = {
         model: modelTag,
         prompt: finalPrompt,
-        steps: defaultSteps,
-        width: defaultWidth,
-        height: defaultHeight,
-        timeoutMs: defaultTimeoutMs,
+        preset,
+        timeoutMs: 600_000,
       };
 
       const start = await startImageGeneration(req);
@@ -199,8 +197,20 @@ export const useImageStore = create<ImageState>((set, get) => ({
             set({ error: msg, progressText: null });
             const hint = (data as any)?.hint as string | undefined;
             const details = (data as any)?.details as string | undefined;
+            const autostartError = (data as any)?.autostartError as string | undefined;
+            const autostart = (data as any)?.autostart as any;
+            const autostartReason = typeof autostart?.reason === "string" ? autostart.reason : "";
+            const autostartHint = typeof autostart?.hint === "string" ? autostart.hint : "";
             const extra = [hint, details].filter((x) => typeof x === "string" && x.trim().length).join("\n");
-            updatePlaceholder({ text: extra ? `Error: ${msg}\n${extra}` : `Error: ${msg}` });
+            const more = [
+              extra,
+              autostartError ? `Autostart error: ${autostartError}` : "",
+              autostartReason ? `Autostart reason: ${autostartReason}` : "",
+              autostartHint ? `Autostart hint: ${autostartHint}` : "",
+            ]
+              .filter((x) => typeof x === "string" && x.trim().length)
+              .join("\n");
+            updatePlaceholder({ text: more ? `Error: ${msg}\n${more}` : `Error: ${msg}` });
           } catch {
             set({ error: "Image generation failed", progressText: null });
             updatePlaceholder({ text: "Error: Image generation failed" });
@@ -242,7 +252,8 @@ export const useImageStore = create<ImageState>((set, get) => ({
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Image generation failed";
-      set({ generating: false, error: msg, progressText: null });
+      // Preserve any more specific error already set by the image_error SSE event.
+      set((s) => ({ generating: false, error: s.error || msg, progressText: null }));
       updatePlaceholder({ text: `Error: ${msg}` });
     } finally {
       try {

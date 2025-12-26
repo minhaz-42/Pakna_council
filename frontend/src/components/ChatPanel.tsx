@@ -76,23 +76,17 @@ export function ChatPanel() {
                     <div className="whitespace-pre-wrap text-sm leading-relaxed">
                       {round.user.text}
                     </div>
+                    {round.user.imageDataUrl && round.user.text.startsWith("Camera motion event.") ? (
+                      <div className="mt-3">
+                        <ImageMessage
+                          dataUrl={round.user.imageDataUrl}
+                          title="Camera Snapshot"
+                          filename={`pakna-camera-${round.user.id}.png`}
+                        />
+                      </div>
+                    ) : null}
                   </div>
                 </div>
-
-                {(() => {
-                  const img = round.modelById.get("image_gen");
-                  if (!img) return null;
-                  if (img.imageDataUrl) return <ImageMessage dataUrl={img.imageDataUrl} />;
-                  if (!img.text?.trim()) return null;
-                  return (
-                    <div className="rounded-xl border border-council-border bg-black/20 p-4">
-                      <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
-                        Image Generation
-                      </div>
-                      <div className="whitespace-pre-wrap text-sm leading-relaxed">{img.text}</div>
-                    </div>
-                  );
-                })()}
 
                 <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                   {models.map((m) => {
@@ -132,6 +126,22 @@ export function ChatPanel() {
                       <div className="whitespace-pre-wrap text-sm leading-relaxed">
                         {finalMsg.text}
                       </div>
+                    </div>
+                  );
+                })()}
+
+                {(() => {
+                  const img = round.modelById.get("image_gen");
+                  if (!img) return null;
+                  if (img.imageDataUrl)
+                    return <ImageMessage dataUrl={img.imageDataUrl} title="Generated Image" />;
+                  if (!img.text?.trim()) return null;
+                  return (
+                    <div className="rounded-xl border border-council-border bg-black/20 p-4">
+                      <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
+                        Image Generation
+                      </div>
+                      <div className="whitespace-pre-wrap text-sm leading-relaxed">{img.text}</div>
                     </div>
                   );
                 })()}

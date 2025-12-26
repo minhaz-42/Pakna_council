@@ -84,7 +84,11 @@ type CouncilState = {
   refinePromptForImage: (basePrompt: string) => Promise<string>;
 
   sendUserMessage: (text: string, imageDataUrl?: string) => void;
-  sendCameraMotionToCouncil: (visionSummary: string, imageDataUrl?: string) => Promise<void>;
+  sendCameraMotionToCouncil: (
+    visionSummary: string,
+    imageDataUrl?: string,
+    opts?: { autoImage?: { enabled: boolean; model?: string; preset?: "fast" | "quality" | string } }
+  ) => Promise<void>;
   regenerateLastPrompt: () => void;
   markVerdict: (messageId: string, verdict: Verdict) => void;
 };
@@ -477,10 +481,13 @@ export const useCouncilStore = create<CouncilState>()(
         }
       },
 
-      sendCameraMotionToCouncil: async (visionSummary, imageDataUrl) => {
+      sendCameraMotionToCouncil: async (visionSummary, imageDataUrl, opts) => {
         const summary = (visionSummary || "").trim();
         const hasImage = Boolean(imageDataUrl && imageDataUrl.trim().length);
         if (!summary && !hasImage) return;
+
+        const autoImage = opts?.autoImage;
+        const autoImageEnabled = Boolean(autoImage?.enabled);
 
         const { activeSessionId } = get();
         const priorMessages = get().messages;
@@ -502,6 +509,7 @@ export const useCouncilStore = create<CouncilState>()(
           role: "user",
           createdAtIso: nowIso(),
           text: prompt,
+          imageDataUrl: hasImage ? (imageDataUrl as string) : undefined,
         };
 
         const responseIdByModelId = new Map<string, string>();
@@ -588,6 +596,14 @@ export const useCouncilStore = create<CouncilState>()(
               models: tags,
               history,
               image: hasImage ? imageDataUrl : undefined,
+              visionSummary: summary || undefined,
+              autoImage: autoImageEnabled
+                ? {
+                    enabled: true,
+                    model: (autoImage?.model || "").trim() || undefined,
+                    preset: (autoImage as any)?.preset,
+                  }
+                : undefined,
             }),
           });
 
@@ -599,6 +615,121 @@ export const useCouncilStore = create<CouncilState>()(
 
           await new Promise<void>((resolve, reject) => {
             const es = new EventSource(`/api/council/stream/?id=${encodeURIComponent(startPayload.id)}`);
+
+            let imgEs: EventSource | null = null;
+            let imageMessageId: string | null = null;
+
+            const ensureImagePlaceholder = (modelTag?: string, promptText?: string) => {
+              if (imageMessageId) return imageMessageId;
+              const id = uid("img");
+              imageMessageId = id;
+              const tagLabel = modelTag ? ` (${modelTag})` : "";
+              const txt =
+                "Generating image from council final" +
+                tagLabel +
+                (promptText ? `\n\nPrompt:\n${promptText}` : "") +
+                "\n\nStarting…";
+              const msg: ChatMessage = {
+                id,
+                sessionId: activeSessionId,
+                role: "model",
+                modelId: "image_gen",
+                createdAtIso: nowIso(),
+                text: txt,
+                contentType: "image",
+                verdict: "unmarked",
+              };
+              useCouncilStore.setState((s) => ({ messages: [...s.messages, msg] }));
+              return id;
+            };
+
+            const updateImageMessage = (patch: Partial<ChatMessage>) => {
+              if (!imageMessageId) return;
+              useCouncilStore.setState((s) => ({
+                messages: s.messages.map((m) => (m.id === imageMessageId ? { ...m, ...patch } : m)),
+              }));
+            };
+
+            const startImageStream = (imageStreamId: string, modelTag?: string, promptText?: string) => {
+              if (!imageStreamId) return;
+              if (imgEs) return;
+
+              ensureImagePlaceholder(modelTag, promptText);
+              imgEs = new EventSource(`/api/image/generate/stream/?id=${encodeURIComponent(imageStreamId)}`);
+
+              imgEs.addEventListener("start", () => {
+                updateImageMessage({ text: (promptText ? `Prompt:\n${promptText}\n\n` : "") + "Generating…" });
+              });
+
+              imgEs.addEventListener("progress", (evt) => {
+                try {
+                  const data = JSON.parse((evt as MessageEvent).data);
+                  const pct = typeof data?.pct === "number" ? Math.round(data.pct * 100) : null;
+                  const status = data?.status || "progress";
+                  const line = pct !== null ? `${status} (${pct}%)` : status;
+                  updateImageMessage({ text: (promptText ? `Prompt:\n${promptText}\n\n` : "") + line });
+                } catch {
+                  // ignore
+                }
+              });
+
+              imgEs.addEventListener("image", (evt) => {
+                try {
+                  const data = JSON.parse((evt as MessageEvent).data);
+                  const url = data?.dataUrl;
+                  if (!url) return;
+                  updateImageMessage({ imageDataUrl: url, text: modelTag ? `Generated (${modelTag})` : "Generated" });
+                } catch {
+                  // ignore
+                }
+              });
+
+              imgEs.addEventListener("image_error", (evt) => {
+                try {
+                  const data = JSON.parse((evt as MessageEvent).data);
+                  const msg = data?.error || "Image generation failed";
+                  const hint = typeof data?.hint === "string" ? data.hint : "";
+                  const details = typeof data?.details === "string" ? data.details : "";
+                  const autostartError = typeof data?.autostartError === "string" ? data.autostartError : "";
+                  const autostart = data?.autostart;
+                  const autostartReason = typeof autostart?.reason === "string" ? autostart.reason : "";
+                  const autostartHint = typeof autostart?.hint === "string" ? autostart.hint : "";
+
+                  const extra = [
+                    hint,
+                    details,
+                    autostartError ? `Autostart error: ${autostartError}` : "",
+                    autostartReason ? `Autostart reason: ${autostartReason}` : "",
+                    autostartHint ? `Autostart hint: ${autostartHint}` : "",
+                  ]
+                    .filter((x) => typeof x === "string" && x.trim().length)
+                    .join("\n");
+
+                  updateImageMessage({ text: extra ? `Error: ${msg}\n${extra}` : `Error: ${msg}` });
+                } catch {
+                  updateImageMessage({ text: "Error: Image generation failed" });
+                }
+              });
+
+              imgEs.addEventListener("end", () => {
+                try {
+                  imgEs?.close();
+                } catch {
+                  // ignore
+                }
+                imgEs = null;
+              });
+
+              imgEs.onerror = () => {
+                try {
+                  imgEs?.close();
+                } catch {
+                  // ignore
+                }
+                imgEs = null;
+                updateImageMessage({ text: "Error: Image stream connection failed" });
+              };
+            };
 
             const modelIdByTag = new Map<string, string>();
             for (const m of targetModels) {
@@ -669,6 +800,16 @@ export const useCouncilStore = create<CouncilState>()(
 
                 if (data?.model === "council_final" && stage === "final") {
                   finalEnded = true;
+
+                  const imageStreamId: string = typeof data?.imageStreamId === "string" ? data.imageStreamId : "";
+                  const imageModel: string = typeof data?.imageModel === "string" ? data.imageModel : "";
+                  const imagePrompt: string = typeof data?.imagePrompt === "string" ? data.imagePrompt : "";
+
+                  if (ok && imageStreamId) {
+                    // Do not block the council stream completion on image generation.
+                    startImageStream(imageStreamId, imageModel || undefined, imagePrompt || undefined);
+                  }
+
                   if (!ok) {
                     useCouncilStore.setState((s) => ({
                       messages: s.messages.map((m) =>
@@ -739,6 +880,11 @@ export const useCouncilStore = create<CouncilState>()(
 
             es.onerror = () => {
               es.close();
+              try {
+                imgEs?.close();
+              } catch {
+                // ignore
+              }
               useCouncilStore.setState((s) => ({
                 messages: s.messages.map((m) =>
                   m.id === finalResponseId
