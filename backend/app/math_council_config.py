@@ -18,7 +18,7 @@ class MathCouncilModel:
 DEFAULT_MATH_COUNCIL_MODELS: list[MathCouncilModel] = [
     MathCouncilModel(id="mathstral_7b", name="Mathstral 7B", tag="mathstral:7b"),
     MathCouncilModel(id="qwen_coder_7b", name="Qwen2.5 Coder 7B", tag="qwen2.5-coder:7b"),
-    MathCouncilModel(id="phi", name="Phi", tag="phi:latest"),
+    MathCouncilModel(id="llama3_2_1b", name="Llama3.2 1B", tag="llama3.2:1b"),
     MathCouncilModel(id="gemma2_2b", name="Gemma2 2B", tag="gemma2:2b"),
     MathCouncilModel(id="qwen2_5_1_5b", name="Qwen2.5 1.5B", tag="qwen2.5:1.5b"),
 ]

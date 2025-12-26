@@ -5,9 +5,7 @@ import { defaultImageModels, useImageStore } from "../stores/imageStore";
 import { useCameraStore } from "../stores/cameraStore";
 
 const modes: Array<{ id: CouncilMode; label: string }> = [
-  { id: "research", label: "Research" },
   { id: "council", label: "Council" },
-  { id: "custom", label: "Custom" },
 ];
 
 export function BottomBar() {
@@ -380,9 +378,8 @@ export function BottomBar() {
   );
 
   const modeLabel = useMemo(() => {
-    if (mode === "custom") return selectedModelName;
     return "All models";
-  }, [mode, selectedModelName]);
+  }, []);
 
   const placeholder = useMemo(
     () => (imageMode ? "Describe an image to generate…" : mode === "council" ? "Ask the council…" : "Ask the model…"),
@@ -649,28 +646,7 @@ export function BottomBar() {
 
           <div className="mx-2 h-5 w-px bg-council-border" />
 
-          <div className="flex items-center gap-2">
-            {modes.map((m) => {
-              const active = mode === m.id;
-              return (
-                <button
-                  key={m.id}
-                  onClick={() => setMode(m.id)}
-                  className={
-                    "rounded-md px-3 py-1 text-xs font-semibold " +
-                    (active
-                      ? "bg-council-blue text-white"
-                      : "border border-council-border text-council-muted hover:text-council-text")
-                  }
-                >
-                  {m.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {mode === "council" ? (
-            <div className="ml-3 flex items-center gap-1 rounded-md border border-council-border bg-black/20 p-0.5">
+          <div className="flex items-center gap-1 rounded-md border border-council-border bg-black/20 p-0.5">
               <button
                 type="button"
                 className={
@@ -696,7 +672,6 @@ export function BottomBar() {
                 Math
               </button>
             </div>
-          ) : null}
 
           <div className="flex-1" />
 

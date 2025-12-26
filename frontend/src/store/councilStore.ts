@@ -995,10 +995,7 @@ export const useCouncilStore = create<CouncilState>()(
 
     const priorMessages = get().messages;
 
-    const targetModels =
-      mode === "council" || mode === "research"
-        ? get().models
-        : get().models.filter((m) => m.id === selectedModelId);
+    const targetModels = get().models;
 
     const finalModelId = councilType === "math" ? "math_council_final" : "council_final";
     const streamBase = councilType === "math" ? "/api/math-council" : "/api/council";

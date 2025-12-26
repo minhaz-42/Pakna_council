@@ -1,4 +1,4 @@
-export type CouncilMode = "research" | "council" | "custom";
+export type CouncilMode = "council";
 
 export type CouncilType = "general" | "math";
 

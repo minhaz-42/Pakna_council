@@ -2134,7 +2134,7 @@ def council_stream(request):
                 full_final = ""
                 last_done_obj: dict | None = None
                 try:
-                    for obj in _ollama_stream(best_model, final_prompt, options={"num_predict": 384}):
+                    for obj in _ollama_stream(best_model, final_prompt, options={"num_predict": 2048}):
                         if obj.get("done") is True:
                             last_done_obj = obj
                             break
@@ -2379,7 +2379,7 @@ def math_council_stream(request):
             for obj in _ollama_stream(
                 model=model,
                 prompt=prompt_with_context,
-                options={"num_predict": 384},
+                options={"num_predict": 2048},
                 timeout_s=120 if fast_final else 600,
             ):
                 if obj.get("done") is True:
@@ -2491,7 +2491,7 @@ def math_council_stream(request):
         full_final = ""
         last_done_obj: dict | None = None
         try:
-            for obj in _ollama_stream(final_model, final_prompt, options={"num_predict": 512}):
+            for obj in _ollama_stream(final_model, final_prompt, options={"num_predict": 2048}):
                 if obj.get("done") is True:
                     last_done_obj = obj
                     break
