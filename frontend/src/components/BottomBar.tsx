@@ -24,6 +24,10 @@ export function BottomBar() {
     activeSessionId,
     messages,
     rag,
+    deepReasoning,
+    toggleDeepReasoning,
+    errorMessage,
+    setErrorMessage,
   } = useCouncilStore();
   const {
     enabled: imageMode,
@@ -42,6 +46,7 @@ export function BottomBar() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [voiceOn, setVoiceOn] = useState(false);
+  const [micAvailable, setMicAvailable] = useState<boolean | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
   const actionNoteTimerRef = useRef<number | null>(null);
   const speechRef = useRef<SpeechRecognition | null>(null);
@@ -430,7 +435,56 @@ export function BottomBar() {
     }, 4500);
   };
 
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
+          const devs = await navigator.mediaDevices.enumerateDevices();
+          const hasMic = devs.some((d) => d && d.kind === "audioinput");
+          if (mounted) setMicAvailable(hasMic);
+          const update = async () => {
+            try {
+              const newDevs = await navigator.mediaDevices.enumerateDevices();
+              const has = newDevs.some((d) => d && d.kind === "audioinput");
+              if (mounted) setMicAvailable(has);
+            } catch {
+              // ignore
+            }
+          };
+          try {
+            navigator.mediaDevices.addEventListener("devicechange", update);
+          } catch {
+            // ignore
+          }
+          // cleanup
+          return () => {
+            mounted = false;
+            try {
+              navigator.mediaDevices.removeEventListener("devicechange", update);
+            } catch {
+              // ignore
+            }
+          };
+        } else {
+          if (mounted) setMicAvailable(null);
+        }
+      } catch {
+        if (mounted) setMicAvailable(false);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const toggleVoice = async () => {
+    // If we already know there's no mic, be explicit and avoid prompting permissions.
+    if (micAvailable === false) {
+      showNote("No microphone found. Check input device settings.");
+      return;
+    }
+
     const SR = (window.SpeechRecognition || window.webkitSpeechRecognition) as
       | (new () => SpeechRecognition)
       | undefined;
@@ -606,14 +660,24 @@ export function BottomBar() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
-            onClick={() => {
-              toggleVoice();
-            }}
-          >
-            {voiceOn ? "Listening…" : "Voice"}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              className={
+                "rounded-md border border-council-border px-3 py-1 text-xs " +
+                (micAvailable === false ? "text-council-muted opacity-50 cursor-not-allowed" : "text-council-muted hover:text-council-text")
+              }
+              onClick={() => {
+                toggleVoice();
+              }}
+              disabled={micAvailable === false}
+              title={micAvailable === false ? "No microphone found. Check input device settings." : undefined}
+            >
+              {micAvailable === false ? "Voice (no mic)" : voiceOn ? "Listening…" : "Voice"}
+            </button>
+            {micAvailable === false ? (
+              <div className="text-[11px] text-council-red">No microphone detected</div>
+            ) : null}
+          </div>
           <button
             className={
               "rounded-md px-3 py-1 text-xs " +
@@ -674,6 +738,46 @@ export function BottomBar() {
             </div>
 
           <div className="flex-1" />
+
+          {councilType === "math" ? (
+            <div className="mr-4 flex items-center gap-2">
+              <button
+                className={
+                  "rounded px-2 py-1 text-xs font-semibold " +
+                  (deepReasoning.enabled ? "bg-council-blue text-white" : "text-council-muted hover:text-council-text")
+                }
+                onClick={() => toggleDeepReasoning()}
+                title="Toggle deep reasoning"
+              >
+                🧠 Deep Reasoning
+              </button>
+              {deepReasoning.status === "fallback" && deepReasoning.fallbackReason ? (
+                <div className="text-[11px] text-council-amber">{deepReasoning.fallbackReason}</div>
+              ) : null}
+              {deepReasoning.status === "error" && deepReasoning.fallbackReason ? (
+                <div className="text-[11px] text-red-400">{deepReasoning.fallbackReason}</div>
+              ) : null}
+              {typeof errorMessage === "string" && errorMessage ? (
+                <div className="ml-2 flex items-center gap-2">
+                  <div className="text-[11px] text-red-400">{errorMessage}</div>
+                  <button
+                    className="text-[11px] underline text-council-blue"
+                    onClick={() => void setCouncilType("math")}
+                    title="Retry loading math models"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    className="text-[11px] text-council-muted"
+                    onClick={() => setErrorMessage(null)}
+                    aria-label="Dismiss"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           <button
             className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"

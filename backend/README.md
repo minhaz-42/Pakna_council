@@ -44,3 +44,17 @@ The backend expects Ollama at `http://127.0.0.1:11434`.
 - Hook in Django ORM models to capture councils, reviewers, and comment threads instead of keeping that logic in front-end state.
 - Add authentication and permission classes so chairs, domain experts, and community reps see tailored data.
 - Introduce Django rest-framework or GraphQL on top of the existing views for richer tooling and discovery.
+
+## Deep reasoning (Devstral) configuration
+
+The Math Council supports an optional Devstral final synthesizer for deeper reasoning. This is disabled by default due to memory constraints on small machines. Use the following env vars to enable/configure:
+
+- `PAKNA_MATH_COUNCIL_DEVSTRAL` — (optional) The Ollama model tag to use for Devstral (e.g., `devstral:latest`). If unset, Devstral will only be used when present in `PAKNA_MATH_COUNCIL_MODELS`.
+- `PAKNA_DEVSTRAL_NUM_PREDICT` — (optional) Token budget for Devstral (default: min(PAKNA_NUM_PREDICT_FINAL, 1024)).
+- `PAKNA_DEVSTRAL_TIMEOUT_SECONDS` — (optional) Overall timeout for Devstral synthesis in seconds (default: 180).
+- `PAKNA_FINAL_TIMEOUT_SECONDS` — (optional) Global final-synthesis timeout; set to `0` to disable (default: 120).
+
+Behavior:
+- When the client requests `deepReasoning=true` for a Math Council run, the server will attempt to run Devstral sequentially (after all parallel models finish) if Devstral is configured and sufficient memory is available.
+- If memory is low or Devstral fails/times out, the server emits a `warning` or `synth_error` SSE event and falls back to the fast synthesizer (SmoLLM2 or configured final model).
+- The frontend listens for `warning` and `synth_error` events and shows user-facing messages when deep reasoning is unavailable or fails.

@@ -85,6 +85,17 @@ type CouncilState = {
   selectedModelId: string;
   rag: RAGState;
   webEnabled: boolean;
+  // Deep reasoning UI state (Devstral)
+  deepReasoning: {
+    enabled: boolean;
+    status: "idle" | "running" | "fallback" | "error";
+    fallbackReason?: string | null;
+  };
+  toggleDeepReasoning: () => void;
+  setDeepReasoningStatus: (status: "idle" | "running" | "fallback" | "error", reason?: string | null) => void;
+  // Ephemeral error message for UI feedback (e.g., failed math models fetch)
+  errorMessage: string | null;
+  setErrorMessage: (msg: string | null) => void;
 
   loadSessionsFromDb: () => Promise<void>;
   loadMessagesFromDb: (sessionId?: string) => Promise<void>;
@@ -133,6 +144,11 @@ export const useCouncilStore = create<CouncilState>()(
         error: null as string | null,
       },
       webEnabled: false,
+      deepReasoning: { enabled: false, status: "idle", fallbackReason: null },
+      toggleDeepReasoning: () => set((s) => ({ deepReasoning: { ...s.deepReasoning, enabled: !s.deepReasoning.enabled, status: !s.deepReasoning.enabled ? "idle" : s.deepReasoning.status, fallbackReason: null } })),
+      setDeepReasoningStatus: (status, reason) => set((s) => ({ deepReasoning: { ...s.deepReasoning, status, fallbackReason: typeof reason === "string" ? reason : null } })),
+      errorMessage: null,
+      setErrorMessage: (msg: string | null) => set({ errorMessage: msg }),
 
       loadSessionsFromDb: async () => {
         try {
@@ -282,32 +298,44 @@ export const useCouncilStore = create<CouncilState>()(
           return;
         }
 
-        const res = await fetch("/api/math-council/models/");
-        const payload = await res.json().catch(() => null);
-        if (!res.ok || !payload?.models || !Array.isArray(payload.models)) {
-          const details = payload?.details || payload?.error || `HTTP ${res.status}`;
-          throw new Error(details);
+        try {
+          const res = await fetch("/api/math-council/models/");
+          const payload = await res.json().catch(() => null);
+          if (!res.ok || !payload?.models || !Array.isArray(payload.models)) {
+            const details = payload?.details || payload?.error || `HTTP ${res.status}`;
+            throw new Error(details);
+          }
+
+          const palette = defaultModels.map((m) => m.colorClass).filter(Boolean);
+          const nextModels: CouncilModel[] = payload.models
+            .map((m: any, idx: number) => {
+              const id = typeof m?.id === "string" ? m.id : `math_${idx + 1}`;
+              const name = typeof m?.name === "string" ? m.name : (typeof m?.tag === "string" ? m.tag : id);
+              const tag = typeof m?.tag === "string" ? m.tag : "";
+              const colorClass = palette[idx % palette.length] || "text-council-muted";
+              return {
+                id,
+                name,
+                ollamaModel: tag,
+                colorClass,
+                status: "idle",
+                metrics: { tokens: 0 },
+              } as CouncilModel;
+            })
+            .filter((m: CouncilModel) => Boolean((m.ollamaModel ?? "").trim()));
+
+          set({ councilType, mathModels: nextModels, models: nextModels, errorMessage: null });
+          return;
+        } catch (err) {
+          const details = (err instanceof Error && err.message) ? err.message : String(err);
+          console.error("Failed to load math models:", details);
+          // Revert to general models and surface an error to the UI
+          set({ councilType: "general", models: get().generalModels, errorMessage: `Failed to load math models: ${details}` });
+          // Keep the error visible until the user retries or dismisses it via the UI.
+          return;
         }
 
-        const palette = defaultModels.map((m) => m.colorClass).filter(Boolean);
-        const nextModels: CouncilModel[] = payload.models
-          .map((m: any, idx: number) => {
-            const id = typeof m?.id === "string" ? m.id : `math_${idx + 1}`;
-            const name = typeof m?.name === "string" ? m.name : (typeof m?.tag === "string" ? m.tag : id);
-            const tag = typeof m?.tag === "string" ? m.tag : "";
-            const colorClass = palette[idx % palette.length] || "text-council-muted";
-            return {
-              id,
-              name,
-              ollamaModel: tag,
-              colorClass,
-              status: "idle",
-              metrics: { tokens: 0 },
-            } as CouncilModel;
-          })
-          .filter((m: CouncilModel) => Boolean((m.ollamaModel ?? "").trim()));
 
-        set({ councilType, mathModels: nextModels, models: nextModels });
       },
 
       setSelectedModelId: (modelId) => set({ selectedModelId: modelId }),
@@ -528,6 +556,24 @@ export const useCouncilStore = create<CouncilState>()(
                     : m
                 ),
               }));
+            } catch {
+              // ignore
+            }
+          });
+
+          es.addEventListener("synth_error", (evt) => {
+            resetTimer();
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              const msg: string = data?.message || "Deep reasoning synthesis failed";
+              if (data?.model === finalModelId && data?.stage === "final") {
+                useCouncilStore.setState((s) => ({
+                  messages: s.messages.map((m) =>
+                    m.id === finalResponseId && !m.text.trim().length ? { ...m, text: String(msg) } : m
+                  ),
+                }));
+                get().setDeepReasoningStatus("error", msg);
+              }
             } catch {
               // ignore
             }
@@ -1410,6 +1456,23 @@ export const useCouncilStore = create<CouncilState>()(
                     : m
                 ),
               }));
+            } catch {
+              // ignore
+            }
+          });
+
+          es.addEventListener("synth_error", (evt) => {
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              const msg: string = data?.message || "Deep reasoning synthesis failed";
+              if (data?.model === finalModelId && data?.stage === "final") {
+                useCouncilStore.setState((s) => ({
+                  messages: s.messages.map((m) =>
+                    m.id === finalResponseId && !m.text.trim().length ? { ...m, text: String(msg) } : m
+                  ),
+                }));
+                get().setDeepReasoningStatus("error", msg);
+              }
             } catch {
               // ignore
             }

@@ -28,6 +28,25 @@ from .math_council_config import (
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
+# Logging (persistent rotating file for synthesis-related events)
+import logging
+from logging.handlers import RotatingFileHandler
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+try:
+    LOGS_DIR = Path(__file__).resolve().parents[2] / "logs"
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    fh = RotatingFileHandler(str(LOGS_DIR / "synthesis.log"), maxBytes=5_000_000, backupCount=3)
+    fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(fh)
+except Exception:
+    # Best-effort: don't fail startup if logging can't be configured
+    logging.basicConfig()
+
+import re
+import sys
+
 
 def _env_int(name: str, default: int, *, min_value: int = 1, max_value: int = 32768) -> int:
     raw = os.getenv(name)
@@ -1015,6 +1034,60 @@ def _is_vision_model(model_tag: str) -> bool:
         return True
     if "vision" in tag:
         return True
+    return False
+
+
+def _is_devstral_model(model_tag: str) -> bool:
+    """Return True if the model tag indicates Devstral."""
+    if not isinstance(model_tag, str):
+        return False
+    return "devstral" in model_tag.lower()
+
+
+def _is_memory_low_for_devstral() -> bool:
+    """Heuristic memory check for Devstral runs.
+
+    Uses psutil if available; otherwise on macOS falls back to parsing vm_stat and hw.pagesize.
+    Returns True when available memory is below the `PAKNA_DEVSTRAL_MIN_FREE_MEM_MB` threshold (default 2800 MB).
+    """
+    try:
+        min_free_mb = int(os.getenv("PAKNA_DEVSTRAL_MIN_FREE_MEM_MB", "2800"))
+    except Exception:
+        min_free_mb = 2800
+    threshold_bytes = int(min_free_mb) * 1024 * 1024
+
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        avail = getattr(vm, "available", None)
+        if isinstance(avail, (int, float)):
+            return int(avail) < threshold_bytes
+    except Exception:
+        pass
+
+    # macOS fallback (vm_stat + hw.pagesize)
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["vm_stat"]).decode("utf-8", errors="replace")
+            pagesize = int(subprocess.check_output(["sysctl", "-n", "hw.pagesize"]).strip())
+            free_pages = 0
+            inactive_pages = 0
+            for line in out.splitlines():
+                if "Pages free" in line:
+                    m = re.search(r"(\d+)", line)
+                    if m:
+                        free_pages = int(m.group(1))
+                if "Pages inactive" in line:
+                    m = re.search(r"(\d+)", line)
+                    if m:
+                        inactive_pages = int(m.group(1))
+            avail_bytes = (free_pages + inactive_pages) * int(pagesize)
+            return avail_bytes < threshold_bytes
+        except Exception:
+            pass
+
+    # Unknown platform or unable to determine: assume sufficient memory
     return False
 
 
@@ -2670,6 +2743,7 @@ def math_council_stream_start(request):
             "rag": rag,
             "web": web,
             "fastFinal": fast_final,
+            "deepReasoning": bool(body.get("deepReasoning")),
             **(
                 {
                     "chatSessionId": str(session_obj.id),
@@ -2726,6 +2800,7 @@ def math_council_stream(request):
     rag = payload.get("rag")
     web = payload.get("web")
     fast_final = bool(payload.get("fastFinal"))
+    deep_reasoning_enabled = bool(payload.get("deepReasoning"))
     chat_session_id = _parse_uuid_str(payload.get("chatSessionId"))
 
     if not prompt:
@@ -2899,6 +2974,114 @@ def math_council_stream(request):
         ok_answers = [a for a in answers if a.get("ok") is True]
 
         # Final consolidation
+        final_synth_label = "math_council_final"
+
+        # If deep reasoning requested, try Devstral sequentially (guarded by memory checks and env override)
+        if deep_reasoning_enabled:
+            devstral_tag = None
+            for m in configured:
+                if _is_devstral_model(m.tag):
+                    devstral_tag = m.tag
+                    break
+            if not devstral_tag:
+                devstral_tag = os.getenv("PAKNA_MATH_COUNCIL_DEVSTRAL", "").strip() or None
+
+            if devstral_tag:
+                # Check memory availability
+                if _is_memory_low_for_devstral():
+                    logger.info("Deep reasoning requested but memory low; disabling Devstral and falling back")
+                    yield _sse("warning", {"kind": "memory_low", "message": "Devstral disabled: low memory, falling back to lightweight synthesizer"})
+                else:
+                    # Attempt Devstral sequential final synthesis
+                    final_synth_model = devstral_tag
+                    yield _sse("start", {"model": final_synth_label, "stage": "final", "synthModel": final_synth_model})
+
+                    final_prompt_dev = _build_math_final_prompt(prompt_for_deliberation, ok_answers, use_devstral=True)
+                    full_final = ""
+                    last_done_obj: dict | None = None
+                    start_time = time.perf_counter()
+
+                    dev_num_predict = _env_int("PAKNA_DEVSTRAL_NUM_PREDICT", min(NUM_PREDICT_FINAL, 1024))
+                    dev_timeout = _env_int("PAKNA_DEVSTRAL_TIMEOUT_SECONDS", 180, min_value=10, max_value=3600)
+
+                    final_q: Queue[tuple[str, object]] = Queue()
+
+                    def dev_producer() -> None:
+                        try:
+                            for obj in _ollama_stream(final_synth_model, final_prompt_dev, options={"num_predict": dev_num_predict, "num_ctx": 4096}, timeout_s=dev_timeout):
+                                final_q.put(("obj", obj))
+                            final_q.put(("done", None))
+                        except urllib.error.HTTPError as exc:
+                            try:
+                                body_txt = exc.read().decode("utf-8", errors="replace")
+                            except Exception:
+                                body_txt = ""
+                            logger.exception("Devstral producer HTTPError model=%s code=%s", final_synth_model, getattr(exc, 'code', None))
+                            final_q.put(("error", {"type": "http", "code": getattr(exc, 'code', None), "body": body_txt}))
+                        except Exception as exc:
+                            logger.exception("Devstral producer failed for model=%s", final_synth_model)
+                            final_q.put(("error", {"type": "exception", "details": str(exc)}))
+
+                    t_dev = Thread(target=dev_producer, daemon=True)
+                    t_dev.start()
+
+                    idle_start = time.perf_counter()
+                    while True:
+                        try:
+                            typ, payload = final_q.get(timeout=8)
+                        except Empty:
+                            yield _sse("token", {"model": "math_council_keepalive", "stage": "ping", "token": "PING"})
+                            if time.perf_counter() - idle_start > dev_timeout:
+                                logger.exception("Devstral final synthesis timed out")
+                                yield _sse("synth_error", {"model": final_synth_label, "stage": "final", "message": "Devstral timed out; falling back to fast synthesizer"})
+                                final_synth_model = None
+                                break
+                            continue
+
+                        idle_start = time.perf_counter()
+
+                        if typ == "obj":
+                            obj = payload
+                            if obj.get("done") is True:
+                                last_done_obj = obj
+                                break
+                            chunk = obj.get("response") or ""
+                            if not isinstance(chunk, str) or not chunk:
+                                continue
+                            full_final += chunk
+                            yield _sse("token", {"model": final_synth_label, "stage": "final", "token": chunk})
+                        elif typ == "done":
+                            break
+                        elif typ == "error":
+                            logger.exception("Devstral producer reported an error: %s", payload)
+                            yield _sse("synth_error", {"model": final_synth_label, "stage": "final", "message": "Devstral failed; falling back to fast synthesizer"})
+                            final_synth_model = None
+                            break
+
+                    t_dev.join(timeout=0.2)
+
+                    # If Devstral succeeded (had done or tokens), finish here
+                    if (last_done_obj or full_final) and final_synth_model == devstral_tag:
+                        duration = time.perf_counter() - start_time
+                        logger.info(
+                            "Devstral final complete: model=%s duration_s=%.3f eval_count=%s",
+                            final_synth_model,
+                            duration,
+                            (last_done_obj or {}).get("eval_count"),
+                        )
+                        yield _sse(
+                            "end",
+                            {
+                                "model": final_synth_label,
+                                "stage": "final",
+                                "ok": True,
+                                "metrics": {"evalCount": (last_done_obj or {}).get("eval_count")},
+                            },
+                        )
+                        return
+                    # Otherwise continue to fallback to fast synthesizer
+
+        # Default final synthesizer (fast): use configured final_model (e.g., SmoLLM2)
         yield _sse("start", {"model": "math_council_final", "stage": "final", "synthModel": final_model})
 
         if len(ok_answers) < 1:
@@ -3652,8 +3835,12 @@ def rag_index(request):
     return JsonResponse({"ok": True, "directoryPath": str(resolved_dir), "files": files, "truncated": truncated})
 
 
-def spa_index(request):
-    """Serve the built React app (frontend/dist/index.html) via Django."""
+def spa_index(request, path: str | None = None):
+    """Serve the built React app (frontend/dist/index.html) via Django.
+
+    Accepts an optional `path` kwarg so the same view can be used as a catch-all
+    for client-side routes (e.g., /app, /app/foo).
+    """
     index_file = FRONTEND_DIST_DIR / "index.html"
     if not index_file.exists():
         return JsonResponse(

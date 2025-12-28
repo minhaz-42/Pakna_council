@@ -28,4 +28,6 @@ urlpatterns = [
     re_path(r"^(?P<path>favicon\.ico|vite\.svg)$", views.frontend_root_file, name="frontend-root-file"),
 
     path("", views.spa_index, name="spa"),
+    # Catch-all for client-side SPA routes (serve index.html for paths like /app, /app/anything)
+    re_path(r"^(?P<path>.*)$", views.spa_index, name="spa-catchall"),
 ]
