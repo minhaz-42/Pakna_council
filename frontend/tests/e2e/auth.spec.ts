@@ -47,3 +47,26 @@ test('sign up then sign in flow (client stub)', async ({ page }) => {
 
   await expect(page.getByText(/send a message to start the council/i)).toBeVisible();
 });
+
+test('session persists across reload and back button returns to landing', async ({ page }) => {
+  // Sign in via the stub
+  await page.goto('/');
+  await page.getByRole('button', { name: /start session/i }).click();
+  await expect(page.getByRole('heading', { name: /welcome back/i })).toBeVisible();
+  await page.getByPlaceholder('Username').fill('persistuser');
+  await page.getByPlaceholder('Password').fill('GoodP@ss1');
+  await page.getByRole('button', { name: /sign in/i }).click();
+
+  // Ensure chat is visible
+  await expect(page.getByText(/send a message to start the council/i)).toBeVisible();
+
+  // Reload page, session should persist and remain on chat
+  await page.reload();
+  await expect(page.getByText(/send a message to start the council/i)).toBeVisible();
+
+  // Back button should be present and navigates to landing
+  const backBtn = page.getByRole('button', { name: /back to landing|← back/i });
+  await expect(backBtn).toBeVisible();
+  await backBtn.click();
+  await expect(page.getByRole('button', { name: /start session/i })).toBeVisible();
+});

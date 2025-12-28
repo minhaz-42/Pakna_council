@@ -1991,6 +1991,8 @@ export const useCouncilStore = create<CouncilState>()(
     }),
     {
       name: "pakna-council-store",
+      // Persist RAG state, plus the authenticated user and UI view so
+      // a logged-in user remains on the chat page after a full reload.
       partialize: (state: CouncilState) =>
         ({
           rag: {
@@ -1998,11 +2000,23 @@ export const useCouncilStore = create<CouncilState>()(
             directoryPath: state.rag.directoryPath,
             indexedFiles: state.rag.indexedFiles,
           },
+          user: state.user,
+          view: state.view,
         }) as any,
       merge: (persistedState: any, currentState: CouncilState) => {
         const persistedRag = persistedState?.rag as Partial<RAGState> | undefined;
+        const persistedUser = persistedState?.user as typeof currentState.user | undefined;
+        const persistedView = persistedState?.view as typeof currentState.view | undefined;
+
+        // If we restored a user but no explicit view, default to 'chat'. This
+        // keeps the user on the chat page after rehydration instead of falling
+        // back to the landing page.
+        const resolvedView = persistedView ?? (persistedUser ? "chat" : currentState.view);
+
         return {
           ...currentState,
+          user: persistedUser ?? currentState.user,
+          view: resolvedView,
           rag: {
             ...currentState.rag,
             ...(persistedRag ?? {}),
