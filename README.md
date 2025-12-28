@@ -100,48 +100,214 @@ The Django backend will serve the built app from `frontend/dist`.
 ```
 
 This pulls:
-- qwen2.5:1.5b
-- gemma2:2b
-- llama3.2:1b
-- smollm2:1.7b
-- tinyllama:1.1b
+# Pakna Council
 
-#### For Math Council (Recommended):
+Pakna Council is a local-first, multi-model "AI Council" that runs one or more LLMs (via Ollama) to provide parallel perspectives and a synthesized response. The project combines streaming token outputs (SSE), vision inputs, optional image generation, and RAG indexing to create context-aware, interactive sessions.
+
+--
+
+## Highlights
+
+- Multi-model deliberation and synthesis
+- Token-level streaming responses (SSE)
+- Math Council: reproducible math reasoning + verification
+- Vision features: image uploads & live camera motion prompts (vision-capable models required)
+- Optional local image generation via Automatic1111 (SSE progress events)
+- RAG: local document indexing for improved context
+
+--
+
+## Table of contents
+1. [Quick start](#quick-start)
+2. [Architecture overview](#architecture-overview)
+3. [Configuration & env vars](#configuration--env-vars)
+4. [API reference (high level)](#api-reference-high-level)
+5. [Streaming (SSE) details](#streaming-sse-details)
+6. [Auth & security notes](#auth--security-notes)
+7. [Development & testing](#development--testing)
+8. [Troubleshooting](#troubleshooting)
+9. [Contributing & checklist](#contributing--checklist)
+
+--
+
+## Quick start
+
+Prereqs: Python 3.11+, Node.js 18+, Ollama installed and running. Optional: Automatic1111 for image generation.
+
+Backend (from repo root):
+
 ```bash
+# create & activate venv
+python -m venv .venv
+source .venv/bin/activate
+
+# install python deps
+pip install -r backend/requirements.txt
+
+# apply migrations
+cd backend
+python manage.py migrate
+
+# run dev server (default 127.0.0.1:8000)
+python manage.py runserver
+```
+
+Frontend (dev):
+
+```bash
+npm --prefix frontend install
+npm --prefix frontend run dev    # http://127.0.0.1:5173
+```
+
+Frontend (build):
+
+```bash
+npm --prefix frontend run build
+# built assets are placed in frontend/dist and served by Django when configured
+```
+
+Pull recommended Ollama models (helper script included):
+
+```bash
+./scripts/pull_ollama_models.sh
+# or pull specific models, e.g.:
 ollama pull mathstral:7b
 ollama pull qwen2.5-coder:7b
+ollama pull llava:7b  # vision model
 ```
 
-#### For Vision Features:
+--
+
+## Architecture overview
+
+- Backend: Django app under `backend/` exposing JSON APIs and StreamingHttpResponse-based SSE endpoints. Key code: `backend/app/views.py`, `backend/app/models.py`.
+- Frontend: React + Vite app under `frontend/` using Zustand for state at `frontend/src/store/councilStore.ts` and service wrappers under `frontend/src/services/`.
+- Local model runtime: Ollama (default `http://127.0.0.1:11434`). Optional Automatic1111 for image generation (`PAKNA_IMAGE_GEN_BACKEND=a1111`).
+
+--
+
+## Configuration & env vars
+
+Notable environment variables used by the backend (defaults and more are implemented in `backend/app/views.py` and `backend/app/math_council_config.py`):
+
+- `PAKNA_MATH_COUNCIL_MODELS` — JSON array or comma-separated model tags used by Math Council
+- `PAKNA_MATH_COUNCIL_FINAL_MODEL` — optional final model used for deep reasoning
+- `PAKNA_IMAGE_GEN_BACKEND` — `a1111` or `disabled` (default: `a1111`)
+- `PAKNA_A1111_BASE_URL` — Automatic1111 URL (default: `http://127.0.0.1:7860`)
+- `PAKNA_A1111_AUTOSTART` — enable autostart for A1111 when available
+- `PAKNA_NUM_PREDICT*` — token budgets (see `backend/app/views.py` for names and defaults)
+
+Also check `backend/pakna_council_backend/settings.py` for RAG allowlist defaults and JWT token lifetimes (`SIMPLE_JWT`).
+
+--
+
+## API Reference (high level)
+
+Auth
+- `POST /api/auth/register/` — register, returns `access` and `refresh`
+- `POST /api/auth/login/` — login, returns tokens
+- `POST /api/auth/logout/` — logout (client discards tokens)
+- `GET /api/auth/me/` — validate token and return profile
+- `PUT /api/auth/profile/` — update profile fields
+
+Sessions & messages
+- `GET /api/db/sessions/` — list user sessions
+- `POST /api/db/sessions/` — create a session
+- `GET /api/db/sessions/<id>/messages/` — list messages for a session (user-scoped)
+
+Streaming & chat
+- `POST /api/chat/stream/start/` — create a `StreamRequest` (returns `id`)
+- `GET /api/chat/stream/?id=<id>` — SSE stream that emits `start`, `token`, `end` events
+- `POST /api/council/stream/start/` and `GET /api/council/stream/?id=<id>` — multi-model council runs
+
+Image generation & vision
+- `POST /api/image/generate/start/` — start image generation (returns id)
+- `GET /api/image/generate/stream/?id=<id>` — SSE progress/events for images
+- Vision endpoints accept image data URLs and return metadata/summary
+
+RAG
+- `POST /api/rag/index/` — index a directory for retrieval-augmented responses (server enforces allowlist)
+
+For full request/response examples, see `backend/app/views.py` and the frontend service wrappers in `frontend/src/services/`.
+
+--
+
+## Streaming (SSE) details
+
+Typical flow:
+
+1. Client `POST /.../stream/start/` with prompt and options → server creates `StreamRequest` record and returns `id`.
+2. Client opens an `EventSource` to `/.../stream/?id=<id>`.
+3. Server streams events: `start` (model/run meta), repeated `token` events for chunks, and `end` with final status/metrics.
+
+Important: `EventSource` cannot set custom headers (e.g., Authorization). The project uses the `stream/start` pattern (an authenticated POST that returns an id) so the SSE connection can be authorized server-side by id. Alternatively, use secure cookies in production.
+
+--
+
+## Auth & security notes
+
+- Development: frontend persists tokens in `localStorage` under key `pakna-auth` and calls `GET /api/auth/me/` on init (see `frontend/src/store/councilStore.ts`).
+- Production recommendations: prefer httpOnly cookies for tokens or short-lived access tokens with refresh rotation and server-side revocation/blacklisting.
+
+--
+
+## Development & testing
+
+Install dependencies and run checks:
+
 ```bash
-ollama pull llava:7b
+# backend
+pip install -r backend/requirements.txt
+python manage.py check
+python manage.py test
+
+# frontend
+npm --prefix frontend install
+npx tsc --noEmit
+npm --prefix frontend run build
 ```
 
-## Usage
+End-to-end:
 
-1. Open `http://127.0.0.1:8000/` in your browser
-2. Select council type:
-   - **General**: For general questions
-   - **Math**: For math and programming problems
-3. Type your question and press Enter
-4. Watch as multiple models provide their perspectives
-5. Get a synthesized final answer combining the best insights
-
-## Configuration
-
-### Math Council Models
-
-Edit `backend/app/math_council_config.py` to customize math council models:
-
-```python
-DEFAULT_MATH_COUNCIL_MODELS = [
-    MathCouncilModel(id="mathstral_7b", name="Mathstral 7B", tag="mathstral:7b"),
-    MathCouncilModel(id="qwen_coder_7b", name="Qwen2.5 Coder 7B", tag="qwen2.5-coder:7b"),
-    # Add more models...
-]
+```bash
+npx playwright test
 ```
 
-### Environment Variables
+--
+
+## Troubleshooting & common fixes
+
+- Port in use when running Django: find process with `lsof -i :8000` or start on another port: `python manage.py runserver 8001`.
+- Ollama unreachable: check service status (`ollama status` / `brew services list`) and ensure `OLLAMA_BASE_URL` is correct.
+- Large model memory issues: reduce parallel models or use smaller ones. The math council config is adjustable in `backend/app/math_council_config.py`.
+- SSE auth: since EventSource cannot set headers, use `stream/start` to produce a server-verified id or authenticate via cookies.
+
+--
+
+## Contributing & developer checklist
+
+- Fork → feature branch → PR. Include tests and update docs.
+- Suggested linters/formatters: ESLint + Prettier (frontend), Black + Flake8 (Python).
+- When changing models or DB schema, add migrations (`python manage.py makemigrations`) and document them in the PR.
+
+Quick checklist:
+
+- [ ] Install Python & Node prerequisites
+- [ ] Create virtualenv and `pip install -r backend/requirements.txt`
+- [ ] `npm --prefix frontend install`
+- [ ] Pull Ollama models (`./scripts/pull_ollama_models.sh`)
+- [ ] Run DB migrations
+- [ ] Start backend and frontend dev servers
+
+--
+
+## License & acknowledgements
+
+MIT — see `LICENSE`. Built with Ollama, Django, React, Vite, and many OSS projects.
+
+--
+
+If you want, I can add a CI example (GitHub Actions), an SSE auth playbook, or an architecture diagram next — which would you prefer?
 
 - `PAKNA_MATH_COUNCIL_MODELS`: Comma-separated list or JSON array of model tags
 - `PAKNA_MATH_COUNCIL_FINAL_MODEL`: Model to use for final synthesis
