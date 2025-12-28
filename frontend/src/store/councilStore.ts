@@ -93,6 +93,32 @@ type CouncilState = {
   };
   toggleDeepReasoning: () => void;
   setDeepReasoningStatus: (status: "idle" | "running" | "fallback" | "error", reason?: string | null) => void;
+  // Verification state (for math answers)
+  verification: {
+    verified: boolean | null;
+    confidence: number;
+    reason: string;
+    details: string;
+  };
+  setVerification: (result: { verified: boolean; confidence: number; reason: string; details: string }) => void;
+  clearVerification: () => void;
+  // Vision state (for image-based reasoning)
+  vision: {
+    imagePath: string | null;
+    imageDataUrl: string | null;
+    imageWidth: number;
+    imageHeight: number;
+    imageFormat: string;
+    model: string;
+    fallbackReason: string | null;
+  };
+  setVisionImage: (dataUrl: string, width: number, height: number, format: string) => void;
+  clearVisionImage: () => void;
+  setVisionFallback: (reason: string) => void;
+  // Toasts for transient UI messages
+  toasts: Array<{ id: string; type: "info" | "success" | "warning" | "error"; message: string }>;
+  addToast: (message: string, type?: "info" | "success" | "warning" | "error", timeoutMs?: number) => void;
+  removeToast: (id: string) => void;
   // Ephemeral error message for UI feedback (e.g., failed math models fetch)
   errorMessage: string | null;
   setErrorMessage: (msg: string | null) => void;
@@ -120,6 +146,13 @@ type CouncilState = {
   ) => Promise<void>;
   regenerateLastPrompt: () => void;
   markVerdict: (messageId: string, verdict: Verdict) => void;
+  // Simple auth & routing for landing/login/register
+  view: "landing" | "login" | "register" | "chat";
+  setView: (v: "landing" | "login" | "register" | "chat") => void;
+  user: { id: string; username: string } | null;
+  login: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  register: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  logout: () => void;
 };
 
 const seedIndexedFiles: RAGState["indexedFiles"] = [];
@@ -147,6 +180,81 @@ export const useCouncilStore = create<CouncilState>()(
       deepReasoning: { enabled: false, status: "idle", fallbackReason: null },
       toggleDeepReasoning: () => set((s) => ({ deepReasoning: { ...s.deepReasoning, enabled: !s.deepReasoning.enabled, status: !s.deepReasoning.enabled ? "idle" : s.deepReasoning.status, fallbackReason: null } })),
       setDeepReasoningStatus: (status, reason) => set((s) => ({ deepReasoning: { ...s.deepReasoning, status, fallbackReason: typeof reason === "string" ? reason : null } })),
+      verification: { verified: null, confidence: 0, reason: "", details: "" },
+      setVerification: (result) => set({ verification: result }),
+      clearVerification: () => set({ verification: { verified: null, confidence: 0, reason: "", details: "" } }),
+      vision: {
+        imagePath: null,
+        imageDataUrl: null,
+        imageWidth: 0,
+        imageHeight: 0,
+        imageFormat: "",
+        model: "llava:7b",
+        fallbackReason: null,
+      },
+      setVisionImage: (dataUrl, width, height, format) => set({
+        vision: {
+          imagePath: null,
+          imageDataUrl: dataUrl,
+          imageWidth: width,
+          imageHeight: height,
+          imageFormat: format,
+          model: "llava:7b",
+          fallbackReason: null,
+        },
+      }),
+      clearVisionImage: () => set({
+        vision: {
+          imagePath: null,
+          imageDataUrl: null,
+          imageWidth: 0,
+          imageHeight: 0,
+          imageFormat: "",
+          model: "llava:7b",
+          fallbackReason: null,
+        },
+      }),
+      setVisionFallback: (reason) => set((s) => ({
+        vision: { ...s.vision, fallbackReason: reason },
+      })),
+      // Simple auth & routing
+      view: "landing",
+      setView: (v) => set({ view: v }),
+      user: null,
+      login: async (username, password) => {
+        // Minimal client-side auth; replace with backend integration TODO
+        if (!username || username.trim().length < 3) {
+          return { ok: false, error: "Username must be at least 3 characters" };
+        }
+        const id = uid("u");
+        set({ user: { id, username }, view: "chat" });
+        return { ok: true };
+      },
+      register: async (username, password) => {
+        // Minimal client-side register; replace with backend integration TODO
+        if (!username || username.trim().length < 3) {
+          return { ok: false, error: "Username must be at least 3 characters" };
+        }
+        const id = uid("u");
+        set({ user: { id, username }, view: "chat" });
+        return { ok: true };
+      },
+      logout: () => set({ user: null, view: "landing" }),
+      // Toasts
+      toasts: [],
+      addToast: (message: string, type: "info" | "success" | "warning" | "error" = "info", timeoutMs: number = 4000) => {
+        const id = uid("t");
+        set((s) => ({ toasts: [...s.toasts, { id, type, message }] }));
+        // Auto-dismiss
+        setTimeout(() => {
+          try {
+            get().removeToast(id);
+          } catch {
+            // ignore
+          }
+        }, timeoutMs);
+      },
+      removeToast: (id: string) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
       errorMessage: null,
       setErrorMessage: (msg: string | null) => set({ errorMessage: msg }),
 
@@ -648,6 +756,70 @@ export const useCouncilStore = create<CouncilState>()(
                 // ignore
               }
               reject(e);
+            }
+          });
+
+          es.addEventListener("verification", (evt) => {
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              useCouncilStore.setState((s) => ({
+                verification: {
+                  verified: data?.verified ?? false,
+                  confidence: data?.confidence ?? 0,
+                  reason: data?.reason ?? "",
+                  details: data?.details ?? "",
+                },
+              }));
+
+              // Show a toast with verification result
+              const confPct = Math.round((data?.confidence ?? 0) * 100);
+              if (data?.verified) {
+                useCouncilStore.getState().addToast(`Verified answer (${confPct}%)`, "success", 6000);
+              } else {
+                useCouncilStore.getState().addToast(`Answer unverified (${confPct}%) - ${data?.reason ?? ""}`, "warning", 9000);
+              }
+            } catch (e) {
+              console.warn("Failed to parse verification event", e);
+            }
+          });
+
+          es.addEventListener("vision_metadata", (evt) => {
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              useCouncilStore.setState((s) => ({
+                vision: {
+                  ...s.vision,
+                  model: data?.model ?? "llava:7b",
+                  imageWidth: data?.image_width ?? 0,
+                  imageHeight: data?.image_height ?? 0,
+                },
+              }));
+            } catch (e) {
+              console.warn("Failed to parse vision_metadata event", e);
+            }
+          });
+
+          es.addEventListener("warning", (evt) => {
+            try {
+              const data = JSON.parse((evt as MessageEvent).data);
+              const reason = data?.reason || data?.message || "Unknown warning";
+              
+              // Check if it's a vision fallback warning
+              if (reason.includes("vision") || reason === "image_encode_failed" || reason === "stream_failed") {
+                const msg = data?.message ?? "Vision processing failed";
+                useCouncilStore.setState((s) => ({
+                  vision: {
+                    ...s.vision,
+                    fallbackReason: msg,
+                  },
+                }));
+                useCouncilStore.getState().addToast(`Vision fallback: ${msg}`, "warning", 8000);
+              } else {
+                // Generic warning toast
+                useCouncilStore.getState().addToast(`Warning: ${data?.message ?? reason}`, "warning", 6000);
+              }
+            } catch (e) {
+              console.warn("Failed to parse warning event", e);
             }
           });
 
@@ -1819,6 +1991,8 @@ export const useCouncilStore = create<CouncilState>()(
     }),
     {
       name: "pakna-council-store",
+      // Persist RAG state, plus the authenticated user and UI view so
+      // a logged-in user remains on the chat page after a full reload.
       partialize: (state: CouncilState) =>
         ({
           rag: {
@@ -1826,11 +2000,23 @@ export const useCouncilStore = create<CouncilState>()(
             directoryPath: state.rag.directoryPath,
             indexedFiles: state.rag.indexedFiles,
           },
+          user: state.user,
+          view: state.view,
         }) as any,
       merge: (persistedState: any, currentState: CouncilState) => {
         const persistedRag = persistedState?.rag as Partial<RAGState> | undefined;
+        const persistedUser = persistedState?.user as typeof currentState.user | undefined;
+        const persistedView = persistedState?.view as typeof currentState.view | undefined;
+
+        // If we restored a user but no explicit view, default to 'chat'. This
+        // keeps the user on the chat page after rehydration instead of falling
+        // back to the landing page.
+        const resolvedView = persistedView ?? (persistedUser ? "chat" : currentState.view);
+
         return {
           ...currentState,
+          user: persistedUser ?? currentState.user,
+          view: resolvedView,
           rag: {
             ...currentState.rag,
             ...(persistedRag ?? {}),

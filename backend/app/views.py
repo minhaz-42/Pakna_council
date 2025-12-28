@@ -24,6 +24,17 @@ from .math_council_config import (
     load_math_council_final_model_tag,
     load_math_council_models,
 )
+from .math_verifier import verify_answer, log_verification
+from .vision_handler import (
+    VisionValidationError,
+    VisionMetadata,
+    build_vision_prompt,
+    cleanup_temp_images,
+    encode_image_to_base64,
+    log_vision_operation,
+    save_temp_image,
+    validate_image,
+)
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -99,6 +110,20 @@ def _parse_uuid_str(s: object) -> str | None:
         return raw
     except Exception:
         return None
+
+
+def uid(prefix: str) -> str:
+    """Generate a unique ID with the given prefix.
+    
+    Args:
+        prefix: String prefix (e.g., 'stream', 'vision')
+        
+    Returns:
+        Prefixed unique ID (e.g., 'stream-a1b2c3d4')
+    """
+    import uuid
+    short_id = str(uuid.uuid4()).split('-')[0]
+    return f"{prefix}-{short_id}"
 
 
 @csrf_exempt
@@ -3110,6 +3135,22 @@ def math_council_stream(request):
                 full_final += chunk
                 yield _sse("token", {"model": "math_council_final", "stage": "final", "token": chunk})
 
+            # Verification: Check if the final answer is mathematically valid
+            verification_result = None
+            try:
+                verification_result = verify_answer(
+                    question=prompt,
+                    final_answer=full_final,
+                )
+                log_verification(prompt, full_final, verification_result, logger)
+                yield _sse(
+                    "verification",
+                    verification_result.to_dict(),
+                )
+            except Exception as e:
+                logger.warning(f"Verification failed: {str(e)}", exc_info=True)
+                # Don't crash streaming; verification is informational
+
             yield _sse(
                 "end",
                 {
@@ -3138,6 +3179,279 @@ def math_council_stream(request):
                 },
             )
 
+    resp = StreamingHttpResponse(gen(), content_type="text/event-stream")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-Accel-Buffering"] = "no"
+    return resp
+
+
+@csrf_exempt
+def vision_upload(request):
+    """POST /api/vision/upload/ -> upload and validate an image for vision inference.
+    
+    Body:
+      multipart/form-data with 'image' file field
+      
+    Response:
+      {
+        "ok": true,
+        "image_id": "...",
+        "image_path": "...",
+        "width": 1920,
+        "height": 1080,
+        "format": "image/jpeg",
+        "size_kb": 150.0
+      }
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    
+    if "image" not in request.FILES:
+        return JsonResponse(
+            {"ok": False, "error": "Missing 'image' field"},
+            status=400,
+        )
+    
+    uploaded_file = request.FILES["image"]
+    
+    try:
+        # Read file bytes
+        image_bytes = uploaded_file.read()
+        
+        # Validate image
+        mime_type, width, height = validate_image(image_bytes, uploaded_file.name)
+        
+        # Save to temp directory
+        temp_path = save_temp_image(image_bytes, uploaded_file.name)
+        
+        # Generate image ID
+        image_id = f"vision-{temp_path.stem}"
+        
+        log_vision_operation("UPLOAD", {
+            "image_id": image_id,
+            "filename": uploaded_file.name,
+            "size_bytes": len(image_bytes),
+            "dimensions": f"{width}x{height}",
+            "format": mime_type,
+        })
+        
+        return JsonResponse({
+            "ok": True,
+            "image_id": image_id,
+            "image_path": str(temp_path),
+            "width": width,
+            "height": height,
+            "format": mime_type,
+            "size_kb": len(image_bytes) / 1024.0,
+        })
+    
+    except VisionValidationError as e:
+        logger.warning(f"Vision image validation failed: {str(e)}")
+        return JsonResponse(
+            {"ok": False, "error": str(e)},
+            status=400,
+        )
+    except Exception as e:
+        logger.error(f"Vision upload failed: {str(e)}", exc_info=True)
+        return JsonResponse(
+            {"ok": False, "error": "Upload failed"},
+            status=500,
+        )
+
+
+@csrf_exempt
+def vision_reasoning_start(request):
+    """POST /api/vision/reasoning/start/ -> start vision-based reasoning with uploaded image.
+    
+    Body:
+      {
+        "image_path": "...",
+        "prompt": "...",
+        "model": "llava:7b"  # optional, defaults to first available
+      }
+      
+    Response:
+      {
+        "ok": true,
+        "id": "stream-...",
+        "model": "llava:7b"
+      }
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    
+    try:
+        payload = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+    
+    image_path_str = payload.get("image_path", "").strip()
+    prompt = payload.get("prompt", "").strip()
+    model = payload.get("model", "llava:7b").strip()
+    
+    if not image_path_str or not prompt:
+        return JsonResponse(
+            {"error": "Missing 'image_path' or 'prompt'"},
+            status=400,
+        )
+    
+    if not Path(image_path_str).exists():
+        return JsonResponse(
+            {"error": "Image file not found"},
+            status=404,
+        )
+    
+    # Generate stream ID
+    stream_id = f"vision-{uid('stream')}"
+    
+    # Store inference context
+    vision_context[stream_id] = {
+        "image_path": image_path_str,
+        "prompt": prompt,
+        "model": model,
+    }
+    
+    log_vision_operation("REASONING_START", {
+        "stream_id": stream_id,
+        "model": model,
+        "has_image": True,
+    })
+    
+    return JsonResponse({
+        "ok": True,
+        "id": stream_id,
+        "model": model,
+    })
+
+
+# Global dict for vision context (stream_id -> {image_path, prompt, model})
+vision_context = {}
+
+
+@csrf_exempt
+def vision_stream(request):
+    """GET /api/vision/stream/?id=... -> SSE stream for vision inference.
+    
+    Emits events:
+      - start: inference starting
+      - token: individual response tokens
+      - vision_metadata: model, image dimensions, etc.
+      - warning: fallback or non-fatal error
+      - end: inference complete
+    """
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    
+    stream_id = request.GET.get("id", "").strip()
+    if not stream_id or stream_id not in vision_context:
+        return JsonResponse({"error": "Invalid stream ID"}, status=404)
+    
+    ctx = vision_context.pop(stream_id, {})
+    image_path = Path(ctx.get("image_path", ""))
+    prompt = ctx.get("prompt", "")
+    model = ctx.get("model", "llava:7b")
+    
+    def gen():
+        """Generate SSE events for vision inference."""
+        try:
+            # Emit start
+            yield _sse("start", {"model": model, "stage": "vision"})
+            
+            # Encode image to base64
+            try:
+                image_base64 = encode_image_to_base64(image_path)
+            except Exception as e:
+                logger.error(f"Failed to encode image: {str(e)}", exc_info=True)
+                yield _sse("warning", {
+                    "message": "Could not process image; using text-only reasoning",
+                    "reason": "image_encode_failed",
+                })
+                # Fall back to text-only
+                model_to_use = "neural-chat:7b"
+                prompt_to_use = prompt
+                image_base64 = None
+            else:
+                model_to_use = model
+                prompt_to_use = build_vision_prompt("(Image provided to vision model)", prompt)
+                
+                # Emit vision metadata
+                try:
+                    width = 0
+                    height = 0
+                    mime = "image/jpeg"
+                    if image_path.exists():
+                        from PIL import Image
+                        img = Image.open(image_path)
+                        width, height = img.size
+                        mime = f"image/{image_path.suffix[1:].lower()}"
+                except Exception:
+                    pass
+                
+                vision_metadata = VisionMetadata(
+                    model=model,
+                    image_count=1,
+                    image_width=width,
+                    image_height=height,
+                    image_format=mime,
+                )
+                yield _sse("vision_metadata", vision_metadata.to_dict())
+            
+            # Stream tokens from vision model or fallback
+            full_response = ""
+            last_done_obj = None
+            
+            try:
+                for obj in _ollama_stream(
+                    model_to_use,
+                    prompt_to_use,
+                    images=[image_base64] if image_base64 else None,
+                ):
+                    if obj.get("done") is True:
+                        last_done_obj = obj
+                        break
+                    chunk = obj.get("response") or ""
+                    if not isinstance(chunk, str) or not chunk:
+                        continue
+                    full_response += chunk
+                    yield _sse("token", {
+                        "model": model_to_use,
+                        "stage": "vision",
+                        "token": chunk,
+                    })
+            except Exception as e:
+                logger.error(f"Vision streaming error: {str(e)}", exc_info=True)
+                yield _sse("warning", {
+                    "message": "Vision inference error; reverting to text",
+                    "reason": "stream_failed",
+                })
+            
+            # Emit end
+            yield _sse("end", {
+                "model": model_to_use,
+                "stage": "vision",
+                "ok": True,
+                "metrics": {
+                    "evalCount": (last_done_obj or {}).get("eval_count"),
+                    "totalDurationNs": (last_done_obj or {}).get("total_duration"),
+                    "promptEvalDurationNs": (last_done_obj or {}).get("prompt_eval_duration"),
+                },
+            })
+            
+            log_vision_operation("REASONING_COMPLETE", {
+                "stream_id": stream_id,
+                "model": model_to_use,
+                "tokens": len(full_response.split()),
+            })
+        
+        except Exception as e:
+            logger.error(f"Vision SSE generation failed: {str(e)}", exc_info=True)
+            yield _sse("end", {
+                "model": model,
+                "stage": "vision",
+                "ok": False,
+                "error": "Vision inference failed",
+            })
+    
     resp = StreamingHttpResponse(gen(), content_type="text/event-stream")
     resp["Cache-Control"] = "no-cache"
     resp["X-Accel-Buffering"] = "no"

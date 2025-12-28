@@ -1,0 +1,5 @@
+2025-12-28 10:07:42,447 INFO app.views: UNVERIFIED | Q: hi... | A: Hello! How can I assist you today? Whether it's a math probl... | Confidence: 0.20 | Reason: Could not extract or validate answer. Check format.
+2025-12-28 11:09:11,532 INFO app.views: UNVERIFIED | Q: Camera motion event.
+
+Vision model summary:
+The image provid... | A: The person in the image seems to be looking at their smartph... | Confidence: 0.20 | Reason: Could not extract or validate answer. Check format.
