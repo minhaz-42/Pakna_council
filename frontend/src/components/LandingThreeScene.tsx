@@ -35,28 +35,31 @@ export default function LandingThreeScene() {
       const knotSegments = isLowPower ? 32 : 64;
       const knotTubular = isLowPower ? 8 : 16;
 
-      const islandGeometry = new THREE.TorusKnotGeometry(1, 0.25, knotSegments, knotTubular);
-      const material = new THREE.MeshStandardMaterial({
-        color: 0x3b82f6,
-        metalness: 0.6,
-        roughness: 0.4,
-        emissive: 0x0b1226,
-        emissiveIntensity: 0.2,
-      });
-      const island = new THREE.Mesh(islandGeometry, material);
-      scene.add(island);
+      // Create a lightweight "council" visual: instanced orbiting spheres (efficient draw calls)
+      const memberCount = 6;
+      const sphereGeometry = new THREE.SphereGeometry(isLowPower ? 0.12 : 0.16, isLowPower ? 6 : 8, isLowPower ? 6 : 8);
+      const sphereMaterial = new THREE.MeshBasicMaterial({ color: 0x3b82f6 });
+      const members = new THREE.InstancedMesh(sphereGeometry, sphereMaterial, memberCount);
+      members.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      scene.add(members);
+
+      // Prepare orbital params for instances
+      const orbitParams: Array<{radius:number, speed:number, phase:number, tilt:number}> = [];
+      for (let i = 0; i < memberCount; i++) {
+        orbitParams.push({ radius: 1.8 + i * 0.15, speed: (0.2 + i * 0.05) * (i % 2 === 0 ? 1 : -1), phase: Math.random() * Math.PI * 2, tilt: (Math.random() - 0.5) * 0.4 });
+      }
 
       // Particles: reduced count on low power devices
-      const particleCount = isLowPower ? 120 : 250;
+      const particleCount = isLowPower ? 80 : 160;
       const particlesGeometry = new THREE.BufferGeometry();
       const positions = new Float32Array(particleCount * 3);
       for (let i = 0; i < particleCount * 3; i += 3) {
-        positions[i] = (Math.random() - 0.5) * 8;
-        positions[i + 1] = (Math.random() - 0.5) * 6;
-        positions[i + 2] = (Math.random() - 0.5) * 8;
+        positions[i] = (Math.random() - 0.5) * 6;
+        positions[i + 1] = (Math.random() - 0.5) * 4;
+        positions[i + 2] = (Math.random() - 0.5) * 6;
       }
       particlesGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-      const particlesMaterial = new THREE.PointsMaterial({ color: 0x60a5fa, size: isLowPower ? 0.03 : 0.02, transparent: true });
+      const particlesMaterial = new THREE.PointsMaterial({ color: 0x60a5fa, size: isLowPower ? 0.04 : 0.03, transparent: true });
       const particles = new THREE.Points(particlesGeometry, particlesMaterial);
       scene.add(particles);
 
@@ -79,13 +82,28 @@ export default function LandingThreeScene() {
 
       const measureWindowMs = 6000;
 
+      // Animation: update instanced meshes' matrices for orbits
       const animate = () => {
         if (!mounted) return;
         animationFrameId = requestAnimationFrame(animate);
         frameCount++;
 
-        island.rotation.x += isLowPower ? 0.002 : 0.005;
-        island.rotation.y += isLowPower ? 0.002 : 0.005;
+        const t = performance.now() / 1000;
+        const tempMat = new THREE.Matrix4();
+        const tempPos = new THREE.Vector3();
+        const tempQuat = new THREE.Quaternion();
+        const tempScale = new THREE.Vector3(1,1,1);
+
+        for (let i = 0; i < members.count; i++) {
+          const p = orbitParams[i];
+          const angle = t * p.speed + p.phase;
+          tempPos.set(Math.cos(angle) * p.radius, Math.sin(angle * 0.5) * 0.2, Math.sin(angle) * p.radius * (0.6 + i * 0.02));
+          tempQuat.setFromEuler(new THREE.Euler(p.tilt, angle, 0));
+          tempMat.compose(tempPos, tempQuat, tempScale);
+          members.setMatrixAt(i, tempMat);
+        }
+        members.instanceMatrix.needsUpdate = true;
+
         particles.rotation.y += isLowPower ? 0.0005 : 0.001;
 
         renderer.render(scene, camera);
