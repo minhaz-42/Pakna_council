@@ -9,7 +9,7 @@ test.beforeEach(async ({ page }) => {
 
 test('sign up then sign in flow (client stub)', async ({ page }) => {
   // Register
-  const createBtn = page.getByRole('button', { name: /create.*account/i });
+  const createBtn = page.getByRole('button', { name: /create account/i });
   await expect(createBtn).toBeVisible({ timeout: 10000 });
   await createBtn.click({ force: true });
   await expect(page.getByRole('heading', { name: /create council/i })).toBeVisible({ timeout: 10000 });
