@@ -9,8 +9,9 @@ test('capture three.js perf metrics (baseline)', async ({ page }) => {
   await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
   await page.reload();
 
-  // Wait up to 12s for the in-page perf measurement to appear
-  const perf = await page.waitForFunction(() => (window as any).__PAKNA_THREE_PERF ?? null, null, { timeout: 12000 });
+  // Wait up to 20s for the lazy-loaded scene and perf measurement to appear
+  await page.waitForSelector('canvas', { timeout: 15000 });
+  const perf = await page.waitForFunction(() => (window as any).__PAKNA_THREE_PERF ?? null, null, { timeout: 20000 });
   const perfValue = await perf.jsonValue();
 
   // Save artifact

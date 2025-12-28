@@ -23,8 +23,8 @@ export default function LandingThreeScene() {
       const lowMemory = typeof navigator !== 'undefined' && (navigator as any).deviceMemory && (navigator as any).deviceMemory <= 2;
       const lowCpu = typeof navigator !== 'undefined' && (navigator as any).hardwareConcurrency && (navigator as any).hardwareConcurrency <= 2;
       const isLowPower = prefersReduced || lowMemory || lowCpu;
-
-      scene = new THREE.Scene();
+      // Indicate we've started initializing the scene (useful for perf probes)
+      try { (window as any).__PAKNA_THREE_STARTED = true; } catch (e) {}      scene = new THREE.Scene();
       camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 1000);
       renderer = new THREE.WebGLRenderer({ canvas: canvasRef.current, alpha: true, antialias: !isLowPower });
 
