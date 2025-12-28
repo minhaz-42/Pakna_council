@@ -172,9 +172,12 @@ export function BottomBar() {
           // Clear previous output for the new event.
           setCameraText("");
 
+          const visionHeaders: Record<string,string> = { "Content-Type": "application/json" };
+          const visionToken = (window as any).__PAKNA_STORE__?.getState?.()?.authToken;
+          if (visionToken) visionHeaders.Authorization = `Bearer ${visionToken}`;
           const startRes = await fetch("/api/chat/stream/start/", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: visionHeaders,
             body: JSON.stringify({
               prompt: VISION_PROMPT,
               model: VISION_MODEL_TAG,

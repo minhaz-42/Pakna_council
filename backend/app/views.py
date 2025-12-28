@@ -25,6 +25,16 @@ from .math_council_config import (
     load_math_council_models,
 )
 from .math_verifier import verify_answer, log_verification
+
+# REST / auth helpers
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework import status
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenObtainPairView
 from .vision_handler import (
     VisionValidationError,
     VisionMetadata,
@@ -126,12 +136,24 @@ def uid(prefix: str) -> str:
     return f"{prefix}-{short_id}"
 
 
-@csrf_exempt
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
 def db_sessions(request):
-    """GET/POST /api/db/sessions/ - minimal DB-backed chat sessions API."""
+    """GET/POST /api/db/sessions/ - minimal DB-backed chat sessions API.
+
+    - Authenticated users see only their own sessions.
+    - Anonymous users see anonymous sessions (user is null).
+    """
+    user = getattr(request, "user", None)
+
     if request.method == "GET":
         items = []
-        for s in ChatSession.objects.all().order_by("-created_at")[:200]:
+        if user and getattr(user, "is_authenticated", False):
+            qs = ChatSession.objects.filter(user=user)
+        else:
+            qs = ChatSession.objects.filter(user__isnull=True)
+
+        for s in qs.order_by("-created_at")[:200]:
             items.append(
                 {
                     "id": str(s.id),
@@ -141,22 +163,158 @@ def db_sessions(request):
             )
         return JsonResponse({"sessions": items})
 
+
+# -----------------------
+# Authentication endpoints
+# -----------------------
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def api_register(request):
+    """POST /api/auth/register/ - creates a new user and returns JWT tokens.
+
+    Expected JSON: {username, password, display_name?}
+    """
+    User = get_user_model()
+    data = request.data or {}
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+    display_name = (data.get("display_name") or "").strip()
+
+    if not username or len(username) < 3:
+        return Response({"error": "username must be at least 3 characters"}, status=status.HTTP_400_BAD_REQUEST)
+    if not password or len(password) < 6:
+        return Response({"error": "password must be at least 6 characters"}, status=status.HTTP_400_BAD_REQUEST)
+
+    if User.objects.filter(username__iexact=username).exists():
+        return Response({"error": "username already exists"}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        # run Django password validators
+        validate_password(password)
+    except Exception as exc:  # pragma: no cover - validator details
+        return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    user = User.objects.create_user(username=username, password=password)
+    if display_name:
+        try:
+            user.profile.display_name = display_name
+            user.profile.save()
+        except Exception:
+            # ignore profile save failure - profile should be auto-created by signal
+            pass
+
+    refresh = RefreshToken.for_user(user)
+    return Response({
+        "user": {"id": user.id, "username": user.username},
+        "access": str(refresh.access_token),
+        "refresh": str(refresh),
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def api_login(request):
+    """POST /api/auth/login/ - returns JWT tokens for valid credentials.
+
+    Expected JSON: {username, password}
+    """
+    User = get_user_model()
+    data = request.data or {}
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+
+    if not username or not password:
+        return Response({"error": "username and password required"}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        user = User.objects.get(username__iexact=username)
+    except User.DoesNotExist:
+        return Response({"error": "invalid credentials"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    if not user.check_password(password):
+        return Response({"error": "invalid credentials"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    refresh = RefreshToken.for_user(user)
+    return Response({"user": {"id": user.id, "username": user.username}, "access": str(refresh.access_token), "refresh": str(refresh)})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def api_logout(request):
+    """POST /api/auth/logout/ - client should discard tokens. This endpoint always returns 204.
+    (Blacklisting refresh tokens is optional and not implemented here.)
+    """
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@api_view(["GET"]) 
+@permission_classes([IsAuthenticated])
+def api_me(request):
+    """GET /api/auth/me/ - return current user + profile information."""
+    user = request.user
+    profile = getattr(user, "profile", None)
+    return Response({
+        "id": user.id,
+        "username": user.username,
+        "display_name": getattr(profile, "display_name", ""),
+        "avatar_url": getattr(profile, "avatar_url", ""),
+        "preferences": getattr(profile, "preferences", {}),
+    })
+
+
+@api_view(["PUT"]) 
+@permission_classes([IsAuthenticated])
+def api_profile(request):
+    """PUT /api/auth/profile/ - update current user's profile fields."""
+    user = request.user
+    profile = getattr(user, "profile", None)
+    if profile is None:
+        return Response({"error": "profile not found"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    data = request.data or {}
+    display_name = data.get("display_name")
+    avatar_url = data.get("avatar_url")
+    preferences = data.get("preferences")
+
+    changed = False
+    if isinstance(display_name, str):
+        profile.display_name = display_name.strip()
+        changed = True
+    if isinstance(avatar_url, str):
+        profile.avatar_url = avatar_url.strip()
+        changed = True
+    if isinstance(preferences, dict):
+        profile.preferences.update(preferences)
+        changed = True
+
+    if changed:
+        profile.save()
+
+    return Response({
+        "id": user.id,
+        "username": user.username,
+        "display_name": profile.display_name,
+        "avatar_url": profile.avatar_url,
+        "preferences": profile.preferences,
+    })
+
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
 
-    try:
-        body = json.loads((request.body or b"{}").decode("utf-8"))
-    except json.JSONDecodeError:
-        body = {}
-
-    title = body.get("title")
+    data = request.data or {}
+    title = data.get("title")
     title = title.strip() if isinstance(title, str) and title.strip() else "Council session"
-    s = ChatSession.objects.create(title=title)
+
+    # Create session; bind to authenticated user when present
+    s = ChatSession.objects.create(title=title, user=user if getattr(user, "is_authenticated", False) else None)
     return JsonResponse({"session": {"id": str(s.id), "title": s.title, "createdAtIso": _dt_iso(s.created_at)}})
 
 
 def db_session_messages(request, session_id):
-    """GET /api/db/sessions/<uuid>/messages/ - DB message history ordered by created_at."""
+    """GET /api/db/sessions/<uuid>/messages/ - DB message history ordered by created_at.
+
+    Access control: sessions owned by a user are only readable by that user (or superuser).
+    """
     if request.method != "GET":
         return JsonResponse({"error": "Method not allowed"}, status=405)
 
@@ -174,11 +332,15 @@ def db_session_messages(request, session_id):
     except Exception:
         return JsonResponse({"error": "session not found"}, status=404)
 
+    # Access control
+    user = getattr(request, "user", None)
+    if s.user is not None and not (user and getattr(user, "is_authenticated", False) and (user == s.user or getattr(user, "is_superuser", False))):
+        return JsonResponse({"error": "forbidden"}, status=403)
+
     qs = ChatMessage.objects.filter(session=s).order_by("created_at")
     if council_type:
         # councilType is stored in metrics to avoid schema migrations.
         qs = qs.filter(metrics__councilType=council_type)
-
     items = []
     for m in qs[:5000]:
         metrics = m.metrics if isinstance(m.metrics, dict) else {}

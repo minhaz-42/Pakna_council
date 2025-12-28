@@ -153,13 +153,23 @@ type CouncilState = {
   login: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   register: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   logout: () => void;
+  // Auth tokens and helpers
+  authToken: string | null;
+  refreshToken: string | null;
+  isAuthenticated: boolean;
+  setAuthTokens: (access: string | null, refresh: string | null) => void;
+  initAuth: () => Promise<void>;
 };
 
 const seedIndexedFiles: RAGState["indexedFiles"] = [];
 
-export const useCouncilStore = create<CouncilState>()(
+type HydrationState = { hasHydrated: boolean; setHasHydrated: (v: boolean) => void };
+export const useCouncilStore = create<CouncilState & HydrationState>()(
   persist(
-    (set, get): CouncilState => ({
+    (set, get): CouncilState & HydrationState => ({
+      // Hydration state
+      hasHydrated: false,
+      setHasHydrated: (v: boolean) => set({ hasHydrated: v }),
       mode: "council",
       councilType: "general",
       generalModels: defaultModels,
@@ -219,27 +229,110 @@ export const useCouncilStore = create<CouncilState>()(
       })),
       // Simple auth & routing
       view: "landing",
-      setView: (v) => set({ view: v }),
+      setView: (v) => {
+        // debug: log view changes
+        try { console.info('[Store] setView', v); } catch(e) {}
+        set({ view: v });
+      },
+      authToken: null,
+      refreshToken: null,
+      isAuthenticated: false,
+
       user: null,
+
+      // Set auth tokens locally and persist to localStorage
+      setAuthTokens: (access: string | null, refresh: string | null) => {
+        try { console.info('[Store] setAuthTokens'); } catch(e) {}
+        set({ authToken: access, refreshToken: refresh, isAuthenticated: Boolean(access) });
+        try {
+          if (access) {
+            localStorage.setItem('pakna-auth', JSON.stringify({ access, refresh }));
+          } else {
+            localStorage.removeItem('pakna-auth');
+          }
+        } catch (e) {
+          // ignore storage failures
+        }
+      },
+
+      // Initialize auth state from storage and validate via /api/auth/me
+      initAuth: async () => {
+        try {
+          const raw = localStorage.getItem('pakna-auth');
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (parsed?.access) {
+            set({ authToken: parsed.access, refreshToken: parsed.refresh, isAuthenticated: true });
+            // Validate token by fetching /api/auth/me
+            const res = await fetch('/api/auth/me/', { headers: { Authorization: `Bearer ${parsed.access}` } });
+            if (res.ok) {
+              const payload = await res.json();
+              set({ user: { id: payload.id, username: payload.username } });
+            } else {
+              set({ authToken: null, refreshToken: null, isAuthenticated: false, user: null });
+              localStorage.removeItem('pakna-auth');
+            }
+          }
+        } catch (e) {
+          // ignore
+        }
+      },
+
       login: async (username, password) => {
-        // Minimal client-side auth; replace with backend integration TODO
+        try { console.info('[Store] login', username); } catch(e) {}
         if (!username || username.trim().length < 3) {
           return { ok: false, error: "Username must be at least 3 characters" };
         }
-        const id = uid("u");
-        set({ user: { id, username }, view: "chat" });
-        return { ok: true };
+        try {
+          const res = await fetch('/api/auth/login/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            return { ok: false, error: data?.error || 'Login failed' };
+          }
+          const user = data.user;
+          set({ user: { id: user.id, username: user.username }, view: 'chat' });
+          set({ authToken: data.access, refreshToken: data.refresh, isAuthenticated: true });
+          try { localStorage.setItem('pakna-auth', JSON.stringify({ access: data.access, refresh: data.refresh })); } catch {}
+          return { ok: true };
+        } catch (e) {
+          return { ok: false, error: 'Network error' };
+        }
       },
+
       register: async (username, password) => {
-        // Minimal client-side register; replace with backend integration TODO
+        try { console.info('[Store] register', username); } catch(e) {}
         if (!username || username.trim().length < 3) {
           return { ok: false, error: "Username must be at least 3 characters" };
         }
-        const id = uid("u");
-        set({ user: { id, username }, view: "chat" });
-        return { ok: true };
+        try {
+          const res = await fetch('/api/auth/register/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            return { ok: false, error: data?.error || 'Registration failed' };
+          }
+          const user = data.user;
+          set({ user: { id: user.id, username: user.username }, view: 'chat' });
+          set({ authToken: data.access, refreshToken: data.refresh, isAuthenticated: true });
+          try { localStorage.setItem('pakna-auth', JSON.stringify({ access: data.access, refresh: data.refresh })); } catch {}
+          return { ok: true };
+        } catch (e) {
+          return { ok: false, error: 'Network error' };
+        }
       },
-      logout: () => set({ user: null, view: "landing" }),
+
+      logout: () => {
+        try { console.info('[Store] logout'); } catch(e) {}
+        set({ user: null, view: "landing", authToken: null, refreshToken: null, isAuthenticated: false });
+        try { localStorage.removeItem('pakna-auth'); } catch {}
+      },
       // Toasts
       toasts: [],
       addToast: (message: string, type: "info" | "success" | "warning" | "error" = "info", timeoutMs: number = 4000) => {
@@ -260,7 +353,7 @@ export const useCouncilStore = create<CouncilState>()(
 
       loadSessionsFromDb: async () => {
         try {
-          const res = await fetch("/api/db/sessions/");
+          const res = await fetch("/api/db/sessions/", { headers: get().authToken ? { Authorization: `Bearer ${get().authToken}` } : {} });
           const payload = await res.json().catch(() => null);
           if (!res.ok) return;
           const sessions = Array.isArray(payload?.sessions) ? payload.sessions : [];
@@ -278,9 +371,11 @@ export const useCouncilStore = create<CouncilState>()(
 
           if (normalized.length === 0) {
             // Create a default DB session so subsequent messages always have DB timestamps.
+            const headers: Record<string, string> = { "Content-Type": "application/json" };
+            if (get().authToken) headers.Authorization = `Bearer ${get().authToken}`;
             const createRes = await fetch("/api/db/sessions/", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers,
               body: JSON.stringify({ title: "Council session" }),
             });
             const createPayload = await createRes.json().catch(() => null);
@@ -312,7 +407,7 @@ export const useCouncilStore = create<CouncilState>()(
         if (!isUuidLike(sid)) return;
         const ct = get().councilType;
         try {
-          const res = await fetch(`/api/db/sessions/${encodeURIComponent(sid)}/messages/?councilType=${encodeURIComponent(ct)}`);
+          const res = await fetch(`/api/db/sessions/${encodeURIComponent(sid)}/messages/?councilType=${encodeURIComponent(ct)}`, { headers: get().authToken ? { Authorization: `Bearer ${get().authToken}` } : {} });
           const payload = await res.json().catch(() => null);
           if (!res.ok) return;
           const msgs = Array.isArray(payload?.messages) ? payload.messages : [];
@@ -351,9 +446,11 @@ export const useCouncilStore = create<CouncilState>()(
       createSession: () => {
         void (async () => {
           try {
+            const headers: Record<string,string> = { "Content-Type": "application/json" };
+            if (get().authToken) headers.Authorization = `Bearer ${get().authToken}`;
             const res = await fetch("/api/db/sessions/", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers,
               body: JSON.stringify({ title: "New session" }),
             });
             const payload = await res.json().catch(() => null);
@@ -407,7 +504,7 @@ export const useCouncilStore = create<CouncilState>()(
         }
 
         try {
-          const res = await fetch("/api/math-council/models/");
+          const res = await fetch("/api/math-council/models/", { headers: get().authToken ? { Authorization: `Bearer ${get().authToken}` } : {} });
           const payload = await res.json().catch(() => null);
           if (!res.ok || !payload?.models || !Array.isArray(payload.models)) {
             const details = payload?.details || payload?.error || `HTTP ${res.status}`;
@@ -851,9 +948,11 @@ export const useCouncilStore = create<CouncilState>()(
         }));
 
         try {
+          const headers: Record<string, string> = { "Content-Type": "application/json" };
+          if (get().authToken) headers.Authorization = `Bearer ${get().authToken}`;
           const res = await fetch("/api/rag/index/", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify({ directoryPath }),
           });
 
@@ -1840,9 +1939,11 @@ export const useCouncilStore = create<CouncilState>()(
               tag
             );
 
+            const headers: Record<string,string> = { "Content-Type": "application/json" };
+            if (get().authToken) headers.Authorization = `Bearer ${get().authToken}`;
             const startRes = await fetch("/api/chat/stream/start/", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers,
               body: JSON.stringify({
                 prompt: trimmed,
                 model: tag,
@@ -2028,6 +2129,11 @@ export const useCouncilStore = create<CouncilState>()(
     } as any
   )
 );
+
+// Expose store for non-React modules (e.g., services) to read auth token without circular imports
+if (typeof window !== "undefined") {
+  (window as any).__PAKNA_STORE__ = useCouncilStore;
+}
 
 function buildMockAnswer(modelName: string, prompt: string): string {
   const header = `${modelName} summary:`;

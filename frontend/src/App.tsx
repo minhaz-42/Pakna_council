@@ -5,10 +5,26 @@ import { Toasts } from "./components/Toasts";
 import { LandingPage } from "./pages/LandingPage";
 import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
+import React, { useEffect } from "react";
 import { useCouncilStore } from "./store/councilStore";
 
 export default function App() {
   const view = useCouncilStore((s) => s.view);
+  const setView = useCouncilStore((s) => s.setView);
+
+  // Sync view with simple path routing: / -> landing, /app -> chat
+  // This avoids adding a router while keeping URLs meaningful.
+  useEffect(() => {
+    const p = window.location.pathname;
+    if (p === "/app" && view !== "chat") setView("chat");
+    if ((p === "/" || p === "") && view !== "landing") setView("landing");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (view === "landing") history.replaceState(null, "", "/");
+    if (view === "chat") history.replaceState(null, "", "/app");
+  }, [view]);
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-council-bg font-sans text-council-text antialiased">

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from django.contrib import admin
 
-from .models import ChatMessage, ChatSession, CouncilRun, RagIndex, StreamRequest
+from django.contrib.auth import get_user_model
+from .models import ChatMessage, ChatSession, CouncilRun, RagIndex, StreamRequest, UserProfile
+
+User = get_user_model()
 
 
 @admin.register(ChatSession)
@@ -39,3 +42,10 @@ class RagIndexAdmin(admin.ModelAdmin):
     list_display = ("updated_at", "directory_path", "truncated")
     search_fields = ("directory_path",)
     ordering = ("-updated_at",)
+
+
+@admin.register(UserProfile)
+class UserProfileAdmin(admin.ModelAdmin):
+    list_display = ("user", "display_name", "created_at")
+    search_fields = ("display_name", "user__username")
+    ordering = ("-created_at",)

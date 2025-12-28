@@ -3,3 +3,4 @@
 
 Vision model summary:
 The image provid... | A: The person in the image seems to be looking at their smartph... | Confidence: 0.20 | Reason: Could not extract or validate answer. Check format.
+2025-12-28 14:52:08,157 INFO app.views: UNVERIFIED | Q: hi... | A: Hello! How can I assist you today?... | Confidence: 0.20 | Reason: Could not extract or validate answer. Check format.

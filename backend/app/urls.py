@@ -21,6 +21,13 @@ urlpatterns = [
     path("api/math-council/stream/", views.math_council_stream, name="math-council-stream"),
 
     path("api/vision/upload/", views.vision_upload, name="vision-upload"),
+
+    # Authentication
+    path("api/auth/register/", views.api_register, name="api-register"),
+    path("api/auth/login/", views.api_login, name="api-login"),
+    path("api/auth/logout/", views.api_logout, name="api-logout"),
+    path("api/auth/me/", views.api_me, name="api-me"),
+    path("api/auth/profile/", views.api_profile, name="api-profile"),
     path("api/vision/reasoning/start/", views.vision_reasoning_start, name="vision-reasoning-start"),
     path("api/vision/stream/", views.vision_stream, name="vision-stream"),
 

@@ -50,26 +50,12 @@ export function ChatPanel() {
   return (
     <section className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center justify-between border-b border-council-border px-5 py-4">
-        <div className="flex items-center gap-4">
-          {/* Back button to return to the landing page */}
-          <button
-            aria-label="Back to landing"
-            className="text-sm rounded px-2 py-1 text-council-muted hover:text-white focus:outline-none focus:ring-2 focus:ring-council-blue"
-            onClick={() => {
-              // Lazily import store setter to avoid adding extra re-renders here.
-              useCouncilStore.getState().setView("landing");
-            }}
-          >
-            ← Back
-          </button>
-
-          <div>
-            <div className="text-lg font-semibold">Pakna Council</div>
-            <div className="text-sm text-council-muted">
-              {models.filter((m) => m.status === "processing").length
-                ? "Generating…"
-                : "Ready"}
-            </div>
+        <div>
+          <div className="text-lg font-semibold">Pakna Council</div>
+          <div className="text-sm text-council-muted">
+            {models.filter((m) => m.status === "processing").length
+              ? "Generating…"
+              : "Ready"}
           </div>
         </div>
 

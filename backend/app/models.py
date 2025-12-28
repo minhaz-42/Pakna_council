@@ -3,16 +3,27 @@ from __future__ import annotations
 import uuid
 
 from django.db import models
+from django.conf import settings
+
+
+# NOTE: We keep auth integration minimal and modular. The UserProfile extends the
+# built-in user model with optional display fields and per-user preferences.
+# This is the first step toward full account support and ties user-owned
+# resources (sessions/messages) to authenticated users.
 
 
 class ChatSession(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    # Optional link to an authenticated user. Null means an anonymous/local session.
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="sessions")
+
     title = models.CharField(max_length=200, default="Council session")
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self) -> str:  # pragma: no cover
-        return f"{self.title} ({self.id})"
-
+        owner = getattr(self.user, "username", "anonymous")
+        return f"{self.title} ({owner})"
 
 class ChatMessage(models.Model):
     class Role(models.TextChoices):
@@ -26,6 +37,10 @@ class ChatMessage(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     session = models.ForeignKey(ChatSession, on_delete=models.CASCADE, related_name="messages")
+
+    # Optional link to the authoring user (for role==USER). Null for model or system messages.
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="messages")
+
     role = models.CharField(max_length=20, choices=Role.choices)
 
     # For role="model" messages (optional for system-style messages like final answer)
@@ -100,3 +115,38 @@ class RagIndex(models.Model):
     files = models.JSONField(default=list, blank=True)  # list[{name,sizeBytes}]
     truncated = models.BooleanField(default=False)
 
+
+class UserProfile(models.Model):
+    """Optional per-user profile metadata. Kept independent of auth
+    implementation details so importing this model doesn't force auth changes.
+
+    - display_name: friendly name shown in UI
+    - avatar_url: optional URL or storage path
+    - preferences: a JSON blob for theme, default council, etc.
+    """
+
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="profile")
+    display_name = models.CharField(max_length=100, blank=True, default="")
+    avatar_url = models.CharField(max_length=500, blank=True, default="")
+    preferences = models.JSONField(default=dict, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self) -> str:  # pragma: no cover
+        return self.display_name or getattr(self.user, "username", "")
+
+
+# Auto-create a UserProfile when a new user is created so downstream code can
+# assume a profile exists without needing to check or create it on every call.
+from django.db.models.signals import post_save
+from django.dispatch import receiver
+
+@receiver(post_save, sender=settings.AUTH_USER_MODEL)
+def _ensure_profile(sender, instance, created, **kwargs):
+    if created:
+        try:
+            UserProfile.objects.create(user=instance)
+        except Exception:
+            # Avoid crashing on edge cases (tests or migration ordering)
+            pass

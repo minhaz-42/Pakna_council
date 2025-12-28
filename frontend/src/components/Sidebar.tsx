@@ -41,16 +41,47 @@ export function Sidebar() {
 
   const indexedFiles = useMemo(() => rag.indexedFiles, [rag.indexedFiles]);
 
+  // Session filter & show-more state
+  const [sessionQuery, setSessionQuery] = useState("");
+  const [showAllSessions, setShowAllSessions] = useState(false);
+  const sessionLimit = 8;
+
+  const filteredSessions = sessions
+    .slice()
+    .sort((a, b) => Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso))
+    .filter((s) => (s.title || "").toLowerCase().includes(sessionQuery.trim().toLowerCase()));
+
+  const displaySessions = showAllSessions ? filteredSessions : filteredSessions.slice(0, sessionLimit);
+
+  const setView = useCouncilStore((s) => s.setView);
+
   return (
     <aside
       className={
-        "h-full border-r border-council-border bg-council-panel/70 backdrop-blur " +
+        "relative h-full border-r border-council-border bg-council-panel/70 backdrop-blur " +
         (collapsed ? "w-[72px]" : "w-[340px]")
       }
     >
       <div className="flex h-full min-h-0 flex-col">
         <div className="flex items-center justify-between px-4 py-3">
-          <div className="text-sm font-semibold tracking-wide">Pakna Council</div>
+          <div className="flex items-center gap-3">
+            <button
+              aria-label="Back to landing"
+              className="p-1 rounded hover:bg-council-blue/10 focus:outline-none focus:ring-2 focus:ring-council-blue text-council-muted z-30 cursor-pointer"
+              onClick={() => {
+                setView("landing");
+              }}
+            >
+              <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" />
+              </svg>
+            </button>
+
+            <div className="flex flex-col">
+              <div className="text-sm font-semibold tracking-wide">Pakna Council</div>
+            </div>
+          </div>
+
           <button
             className="rounded-md border border-council-border px-2 py-1 text-xs text-council-muted hover:text-council-text"
             onClick={() => setCollapsed((v) => !v)}
@@ -63,10 +94,8 @@ export function Sidebar() {
         {!collapsed && (
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
             <section className="rounded-lg border border-council-border bg-black/20 p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <div className="text-xs font-semibold uppercase tracking-widest text-council-muted">
-                  Sessions
-                </div>
+                <div className="mb-2 flex items-center justify-between">
+                <div className="text-xs font-semibold uppercase tracking-widest text-council-muted">Sessions</div>
                 <button
                   className="rounded-md bg-council-blue px-2 py-1 text-xs font-semibold text-white"
                   onClick={createSession}
@@ -74,36 +103,82 @@ export function Sidebar() {
                   + Chat
                 </button>
               </div>
-              <div className="flex flex-col gap-1">
-                {sessions
-                  .slice()
-                  .sort((a, b) => Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso))
-                  .map((s) => {
-                  const active = s.id === activeSessionId;
-                  return (
+
+              {/* Search + filter */}
+              <div className="mb-3 flex items-center gap-2">
+                <label htmlFor="session-search" className="sr-only">Search sessions</label>
+                <input
+                  id="session-search"
+                  value={sessionQuery}
+                  onChange={(e) => setSessionQuery(e.target.value)}
+                  placeholder="Search sessions"
+                  className="flex-1 rounded-md border border-council-border bg-black/10 px-2 py-2 text-sm text-council-muted placeholder:text-council-muted focus:outline-none focus:ring-2 focus:ring-council-blue"
+                />
+                {sessionQuery ? (
+                  <button
+                    aria-label="Clear session search"
+                    onClick={() => setSessionQuery("")}
+                    className="rounded-md px-2 py-1 text-xs text-council-muted hover:text-council-text"
+                  >
+                    Clear
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                {displaySessions.length === 0 ? (
+                  <div className="rounded-md border border-council-border bg-black/20 px-3 py-2 text-xs text-council-muted">No sessions match your search.</div>
+                ) : (
+                  displaySessions.map((s) => {
+                    const active = s.id === activeSessionId;
+                    const isMath = /math/i.test(s.title || "");
+                    const formatted = new Date(s.createdAtIso).toLocaleString([], {
+                      year: "numeric",
+                      month: "short",
+                      day: "2-digit",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    });
+
+                    return (
+                      <button
+                        key={s.id}
+                        onClick={() => setActiveSessionId(s.id)}
+                        aria-current={active ? "true" : undefined}
+                        title={s.title}
+                        className={
+                          "flex items-start justify-between rounded-md px-3 py-2 text-left text-sm transition-colors duration-150 " +
+                          (active
+                            ? "bg-white/10 text-council-text"
+                            : "text-council-muted hover:bg-white/5 hover:text-council-text")
+                        }
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium truncate">{s.title}</div>
+                          <div className="text-xs text-council-muted mt-0.5">{formatted}</div>
+                        </div>
+
+                        <div className="ml-3 shrink-0 flex flex-col items-end">
+                          <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${isMath ? "bg-rose-600 text-white" : "bg-council-blue text-white"}`}>
+                            {isMath ? "MATH" : "COUNCIL"}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+
+                {/* Show more / Show less */}
+                {filteredSessions.length > sessionLimit ? (
+                  <div className="mt-2 text-center">
                     <button
-                      key={s.id}
-                      onClick={() => setActiveSessionId(s.id)}
-                      className={
-                        "flex items-center justify-between rounded-md px-2 py-2 text-left text-sm " +
-                        (active
-                          ? "bg-white/10 text-council-text"
-                          : "text-council-muted hover:bg-white/5 hover:text-council-text")
-                      }
+                      onClick={() => setShowAllSessions((v) => !v)}
+                      className="rounded-md px-3 py-2 text-sm text-council-muted hover:text-council-text"
                     >
-                      <span className="truncate">{s.title}</span>
-                      <span className="ml-3 shrink-0 font-mono text-[11px] text-council-amber">
-                        {new Date(s.createdAtIso).toLocaleString([], {
-                          year: "numeric",
-                          month: "short",
-                          day: "2-digit",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </span>
+                      {showAllSessions ? `Show fewer` : `Show more (${filteredSessions.length - sessionLimit} more)`}
                     </button>
-                  );
-                })}
+                  </div>
+                ) : null}
               </div>
             </section>
 

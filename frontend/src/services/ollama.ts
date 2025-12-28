@@ -41,9 +41,14 @@ export type ImageStreamErrorEvent = {
 export async function startImageGeneration(
   req: ImageGenerateStartRequest
 ): Promise<ImageGenerateStartResponse> {
+  import("../store/councilStore").then((mod) => {});
+  // dynamic import above ensures no circular dependency at module init
+  const authToken = (globalThis as any).__PAKNA_STORE__?.getState?.()?.authToken;
+  const headers: Record<string,string> = { "Content-Type": "application/json" };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const res = await fetch("/api/image/generate/start/", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(req),
   });
 
