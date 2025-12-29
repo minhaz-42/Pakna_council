@@ -14,10 +14,18 @@ export default defineConfig({
     ignoreHTTPSErrors: true,
     baseURL: 'http://localhost:5173',
   },
-  webServer: {
-    command: 'npm run preview -- --port 5173',
-    url: 'http://localhost:5173',
-    timeout: 120_000,
-    reuseExistingServer: !process.env.CI,
-  },
+  webServer: [
+    {
+      command: 'npm run dev -- --port 5173',
+      url: 'http://localhost:5173',
+      timeout: 120_000,
+      reuseExistingServer: !process.env.CI,
+    },
+    {
+      command: 'cd ../backend && python manage.py runserver 8000',
+      url: 'http://localhost:8000/api/auth/me/',
+      timeout: 120_000,
+      reuseExistingServer: !process.env.CI,
+    },
+  ],
 });

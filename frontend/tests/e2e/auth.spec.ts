@@ -14,8 +14,9 @@ test('sign up then sign in flow (client stub)', async ({ page }) => {
   await createBtn.click({ force: true });
   await expect(page.getByRole('heading', { name: /create council/i })).toBeVisible({ timeout: 10000 });
 
-  // Populate fields
-  await page.locator('#register-username').fill('e2euser');
+  // Populate fields with unique username
+  const uniqueUsername = `e2e_${Date.now()}`;
+  await page.locator('#register-username').fill(uniqueUsername);
   await page.locator('#register-password').fill('GoodP@ss1');
   await page.locator('#register-confirm').fill('GoodP@ss1');
 
@@ -29,11 +30,20 @@ test('sign up then sign in flow (client stub)', async ({ page }) => {
   // After stub register, should see chat
   await expect(page.getByText(/send a message to start the council/i)).toBeVisible({ timeout: 10000 });
 
-  // Navigate back to landing and sign in
+  // Navigate back to landing and try to access chat again
   await page.goto('/');
+  
+  // Since user is still authenticated, they should see "Launch Council" button
+  // But let's just log out and then log in again
+  const logoutBtn = page.getByRole('button', { name: /logout/i });
+  if (await logoutBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+    await logoutBtn.click();
+  }
+  
+  // Now should see login button
   await page.getByRole('button', { name: /login/i }).click();
   await expect(page.getByRole('heading', { name: /welcome back/i })).toBeVisible();
-  await page.getByPlaceholder('Username').fill('e2euser');
+  await page.getByPlaceholder('Username').fill(uniqueUsername);
   await page.getByPlaceholder('Password').fill('GoodP@ss1');
   await page.getByRole('button', { name: /sign in/i }).click();
 
@@ -61,5 +71,7 @@ test('session persists across reload and back button returns to landing', async 
   const backBtn = page.getByRole('button', { name: /back to landing|← back/i });
   await expect(backBtn).toBeVisible();
   await backBtn.click();
-  await expect(page.getByRole('button', { name: /login|start free trial/i })).toBeVisible();
+  
+  // Since user is still authenticated, should see "Launch Council" button in hero
+  await expect(page.locator('#hero').getByRole('button', { name: /launch council/i })).toBeVisible();
 });

@@ -19,9 +19,10 @@ test('can navigate to register and create account flow', async ({ page }) => {
   await createBtn.click({ force: true });
   await expect(page.getByRole('heading', { name: /create council/i })).toBeVisible({ timeout: 10000 });
 
-  // Fill register
+  // Fill register with unique username
   await page.waitForSelector('#register-confirm', { timeout: 10000 });
-  await page.locator('#register-username').fill('testuser');
+  const uniqueUsername = `e2e_${Date.now()}`;
+  await page.locator('#register-username').fill(uniqueUsername);
   await page.locator('#register-password').fill('Str0ng!Pass');
   await page.locator('#register-confirm').fill('Str0ng!Pass');
 
