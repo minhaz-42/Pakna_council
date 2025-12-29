@@ -163,6 +163,14 @@ def db_sessions(request):
             )
         return JsonResponse({"sessions": items})
 
+    # POST: create a new session (anonymous if not authenticated).
+    if request.method == "POST":
+        data = request.data if hasattr(request, "data") else json.loads(request.body or "{}")
+        title = (data.get("title") or "").strip()
+        owner = user if user and getattr(user, "is_authenticated", False) else None
+        s = ChatSession.objects.create(user=owner, title=title)
+        return Response({"id": str(s.id), "title": s.title, "createdAtIso": _dt_iso(s.created_at)}, status=status.HTTP_201_CREATED)
+
 
 # -----------------------
 # Authentication endpoints

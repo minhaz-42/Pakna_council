@@ -1,0 +1,58 @@
+# Page snapshot
+
+```yaml
+- main [ref=e5]:
+  - generic [ref=e6]:
+    - button "Back to Home" [ref=e24] [cursor=pointer]:
+      - generic [ref=e25]:
+        - img [ref=e26]
+        - generic [ref=e28]: Back to Home
+    - generic [ref=e32]:
+      - generic [ref=e33]:
+        - img [ref=e37]
+        - heading "Create Council" [level=1] [ref=e39]
+        - paragraph [ref=e40]: Join your private AI deliberation space
+      - generic [ref=e41]:
+        - generic [ref=e43]:
+          - generic [ref=e44]: Username
+          - textbox "Username" [ref=e45]: testuser
+          - generic [ref=e46]: Choose a name for your council profile (local only).
+        - generic [ref=e47]:
+          - generic [ref=e48]:
+            - textbox "Password" [ref=e49]: Str0ng!Pass
+            - generic [ref=e50]: Password
+            - button "Show password" [ref=e52] [cursor=pointer]:
+              - img [ref=e53]
+          - generic [ref=e56]:
+            - generic [ref=e57]: Password strength
+            - generic [ref=e58]: Very Strong
+        - generic [ref=e61]:
+          - generic [ref=e62]:
+            - textbox "Confirm Password" [ref=e63]:
+              - /placeholder: " "
+              - text: Str0ng!Pass
+            - generic [ref=e64]: Confirm Password
+            - button [ref=e65] [cursor=pointer]:
+              - img [ref=e66]
+          - generic [ref=e70]:
+            - img [ref=e71]
+            - text: Passwords match
+        - generic [ref=e74]:
+          - img [ref=e75]
+          - generic [ref=e77]: username already exists
+        - generic [ref=e78]:
+          - img [ref=e80]
+          - paragraph [ref=e82]: Your data stays on your machine. We never store passwords or personal information. All AI models run locally through Ollama.
+        - button "Create Council Account" [ref=e83] [cursor=pointer]:
+          - generic [ref=e84]:
+            - img [ref=e85]
+            - text: Create Council Account
+        - generic [ref=e92]: Already have a council?
+        - button "Sign In to Existing Council" [ref=e93] [cursor=pointer]:
+          - generic [ref=e94]:
+            - text: Sign In to Existing Council
+            - img [ref=e95]
+      - generic [ref=e97]:
+        - paragraph [ref=e98]: • All processing happens locally on your machine •
+        - paragraph [ref=e99]: • No data leaves your device • No cloud dependencies •
+```

@@ -2,69 +2,39 @@
 
 ```yaml
 - main [ref=e5]:
-  - generic [ref=e10]:
-    - generic [ref=e11]:
-      - heading "Pakna Council" [level=1] [ref=e15]
-      - paragraph [ref=e17]:
-        - text: Pakna Council helps you reason confidently — combine symbolic math checks, visual understanding, and multi-model deliberation in a local-first environment.
-        - generic [ref=e18]: All processing happens locally on your machine — private by design.
-      - generic [ref=e19]:
-        - button "Start a private session - login" [ref=e20] [cursor=pointer]:
-          - generic [ref=e22]:
-            - text: Start Session
-            - img [ref=e23]
-        - button "Create a new council account - register" [ref=e25] [cursor=pointer]:
-          - generic [ref=e26]:
-            - text: Create Account
-            - img [ref=e27]
-    - list "Core features" [ref=e29]:
-      - listitem [ref=e30]:
-        - generic [ref=e32]:
-          - generic [ref=e33]: 👁️
-          - heading "Vision Reasoning" [level=3] [ref=e34]
-          - paragraph [ref=e35]: Upload images and ask factual questions about what you see.
-          - paragraph [ref=e36]: Object detection, descriptions, and region-based Q&A.
-          - link "Learn more about Vision Reasoning" [ref=e38] [cursor=pointer]:
-            - /url: "#"
-            - text: Learn more →
-      - listitem [ref=e39]:
-        - generic [ref=e41]:
-          - generic [ref=e42]: 🧮
-          - heading "Math Verifier" [level=3] [ref=e43]
-          - paragraph [ref=e44]: Get verified answers with confidence scores powered by SymPy.
-          - paragraph [ref=e45]: Symbolic checks and numeric validation explain correctness.
-          - link "Learn more about Math Verifier" [ref=e47] [cursor=pointer]:
-            - /url: "#"
-            - text: Learn more →
-      - listitem [ref=e48]:
-        - generic [ref=e50]:
-          - generic [ref=e51]: 🔒
-          - heading "Local-first" [level=3] [ref=e52]
-          - paragraph [ref=e53]: Models run locally via Ollama; data doesn't leave your machine.
-          - paragraph [ref=e54]: No external calls — maintain full control and privacy.
-          - link "Learn more about Local-first" [ref=e56] [cursor=pointer]:
-            - /url: "#"
-            - text: Learn more →
-      - listitem [ref=e57]:
-        - generic [ref=e59]:
-          - generic [ref=e60]: ⚡
-          - heading "Extensible" [level=3] [ref=e61]
-          - paragraph [ref=e62]: Add new models, vision backends, and policies with ease.
-          - paragraph [ref=e63]: Plugin-friendly architecture for experimentation.
-          - link "Learn more about Extensible" [ref=e65] [cursor=pointer]:
-            - /url: "#"
-            - text: Learn more →
-    - generic [ref=e66]:
-      - heading "How it works" [level=4] [ref=e67]
-      - paragraph [ref=e68]: Pakna runs local models and small, verifiable tools (SymPy for math) to provide transparent, reproducible answers — optionally using images you upload. You control your data and your models.
-      - generic [ref=e70]:
-        - generic [ref=e71]:
-          - generic [ref=e72]: Private
-          - generic [ref=e73]: 100% local
-        - generic [ref=e75]:
-          - generic [ref=e76]: Extensible
-          - generic [ref=e77]: Add models
-        - generic [ref=e79]:
-          - generic [ref=e80]: Verifiable
-          - generic [ref=e81]: SymPy checks
+  - generic [ref=e6]:
+    - button "Back to Home" [ref=e31] [cursor=pointer]:
+      - generic [ref=e32]:
+        - img [ref=e33]
+        - generic [ref=e35]: Back to Home
+    - generic [ref=e39]:
+      - generic [ref=e41]:
+        - img [ref=e45]
+        - heading "Welcome Back" [level=1] [ref=e47]
+        - paragraph [ref=e48]: Enter your credentials to access the council
+      - generic [ref=e49]:
+        - generic [ref=e51]:
+          - generic [ref=e52]: Username
+          - textbox "Username" [ref=e53]: persistuser
+          - generic [ref=e54]: Choose a display name (kept locally).
+        - generic [ref=e56]:
+          - generic [ref=e57]: Password
+          - textbox "Password" [ref=e58]: GoodP@ss1
+          - generic [ref=e59]:
+            - button "Show password" [ref=e60] [cursor=pointer]:
+              - img [ref=e61]
+            - button "Forgot password" [ref=e63] [cursor=pointer]: Forgot?
+        - generic [ref=e65]:
+          - img [ref=e66]
+          - generic [ref=e68]: invalid credentials
+        - button "Sign in" [ref=e69] [cursor=pointer]:
+          - generic [ref=e70]:
+            - text: Sign in
+            - img [ref=e71]
+        - generic [ref=e78]: New to council?
+        - button "Create New Council" [ref=e79] [cursor=pointer]:
+          - generic [ref=e80]:
+            - text: Create New Council
+            - img [ref=e81]
+      - paragraph [ref=e84]: Your data remains on your machine • Secured with local encryption
 ```

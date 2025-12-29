@@ -1,0 +1,51 @@
+version: "3.8"
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: pakna_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  celery_worker:
+    image: python:3.11-slim
+    container_name: pakna_celery_worker
+    command: bash -lc "pip install -r backend/requirements.txt && python backend/manage.py migrate --noinput && celery -A pakna_council_backend worker -l info"
+    volumes:
+      - ./:/workspace:cached
+    working_dir: /workspace/backend
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - RUNPOD_API_URL=${RUNPOD_API_URL}
+      - RUNPOD_API_KEY=${RUNPOD_API_KEY}
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: on-failure
+
+  # Optional: developer web service for running Django devserver
+  web:
+    image: python:3.11-slim
+    container_name: pakna_web
+    command: bash -lc "pip install -r requirements.txt && python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
+    volumes:
+      - ./backend:/workspace/backend:cached
+    working_dir: /workspace/backend
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - RUNPOD_API_URL=${RUNPOD_API_URL}
+      - RUNPOD_API_KEY=${RUNPOD_API_KEY}
+    depends_on:
+      - redis
+
+networks:
+  default:
+    name: pakna_dev_network

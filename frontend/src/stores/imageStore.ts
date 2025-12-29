@@ -248,7 +248,8 @@ export const useImageStore = create<ImageState>((set, get) => ({
               return;
             }
             resolve();
-          } catch (e) {            try { if (typeof pollId === 'number') clearInterval(pollId); } catch {}            es!.close();
+          } catch (e) {
+            try { es!.close(); } catch {}
             es = null;
             set({ generating: false, progressText: null });
             reject(e);
@@ -309,6 +310,7 @@ export const useImageStore = create<ImageState>((set, get) => ({
     set({ videoGenerating: true, videoError: null, videoProgressText: "Starting…" });
 
     let es: EventSource | null = null;
+    let pollId: number | null = null;
     try {
       // Start job on backend
       const mod = await import("../services/ollama");
@@ -322,7 +324,6 @@ export const useImageStore = create<ImageState>((set, get) => ({
       await new Promise<void>((resolve, reject) => {
         let isResolved = false;
         // Polling fallback: periodically check job status in case SSE fails to deliver.
-        let pollId: number | null = null;
         const startStatusPoll = () => {
           try {
             const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
@@ -511,7 +512,7 @@ export const useImageStore = create<ImageState>((set, get) => ({
       try { if (typeof pollId === 'number') clearInterval(pollId); } catch {}
       const msg = err instanceof Error ? err.message : "Video generation failed";
       set((s) => ({ videoGenerating: false, videoError: s.videoError || msg, videoProgressText: null }));
-      useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === ("vid") ? { ...m, text: `Error: ${msg}` } : m)) }));
+      useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Error: ${msg}` } : m)) }));
     } finally {
       try {
         if (typeof pollId === 'number') clearInterval(pollId);

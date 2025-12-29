@@ -13,7 +13,6 @@ const features = [
   {
     title: "Real-time streaming",
     description: "See model responses stream as they are generated for rapid feedback.",
-    icon: "⚡",
     gradient: "from-yellow-500/20 to-orange-500/20"
   },
   {
@@ -31,7 +30,6 @@ const features = [
   {
     title: "Anonymous thinking & voting",
     description: "Models deliberate anonymously and vote on final answers to reduce bias.",
-    icon: "🗳️",
     gradient: "from-indigo-500/20 to-blue-500/20"
   },
   {
@@ -152,7 +150,7 @@ export function LandingPage() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex items-center justify-between h-16">
             {/* Logo and Desktop Navigation */}
-            <div className="flex items-center">
+              <div className="flex items-center">
               <button 
                 aria-label="Go to home" 
                 className="flex items-center gap-2 text-lg font-bold tracking-tight text-white hover:opacity-90 transition-all duration-300"
@@ -170,7 +168,7 @@ export function LandingPage() {
               </button>
 
               <nav className="hidden md:flex items-center gap-6 ml-10">
-                {['features', 'councils', 'how'].map((item) => {
+                                {['features', 'councils', 'how'].map((item) => {
                   const label = item.charAt(0).toUpperCase() + item.slice(1);
                   const isActive = activeSection === item;
                   return (
@@ -414,6 +412,8 @@ export function LandingPage() {
             </div>
           </div>
         </section>
+
+        {/* Video section removed: VideoGenerator is available in the chat page instead */}
 
         {/* Features Section */}
         <section id="features" className="px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto py-24 scroll-mt-20"> 

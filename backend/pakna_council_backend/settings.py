@@ -19,6 +19,7 @@ DEBUG = True
 
 ALLOWED_HOSTS: list[str] = ['127.0.0.1',
     'localhost',
+    '0.0.0.0',
     '.ngrok.io',
     'unconvulsive-radia-lacunal.ngrok-free.dev', ]
 
@@ -31,6 +32,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "app",
     "rest_framework",
+    "video_engine",
 ]
 
 MIDDLEWARE = [
@@ -76,8 +78,14 @@ TIME_ZONE = "UTC"
 USE_I18N = True
 USE_TZ = True
 
-STATIC_URL = "static/"
+STATIC_URL = "/static/"
+# Path where `collectstatic` will copy build/static assets for production
+STATIC_ROOT = BASE_DIR / "staticfiles"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# Media (uploaded/generated files) for development
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
 
 # Django REST Framework + JWT configuration
 from datetime import timedelta
@@ -96,3 +104,12 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
     "AUTH_HEADER_TYPES": ("Bearer",),
 }
+
+
+# Celery / Redis configuration for background tasks and pubsub
+import os
+
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", REDIS_URL)
+CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", REDIS_URL)
+

@@ -40,7 +40,16 @@ export function BottomBar() {
     progressText: imageProgressText,
     error: imageError,
     generateImage,
+  mediaMode,
+  setMediaMode,
+  toggleMediaMode,
+  videoGenerating,
+  videoProgressText,
+  videoError,
+  generateVideo,
   } = useImageStore();
+
+  // `imageMode` and `toggleImageMode` are provided by the store for backward compatibility
   const [text, setText] = useState("");
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -390,13 +399,18 @@ export function BottomBar() {
   }, []);
 
   const placeholder = useMemo(
-    () => (imageMode ? "Describe an image to generate…" : mode === "council" ? "Ask the council…" : "Ask the model…"),
-    [mode, imageMode]
+    () => (mediaMode === "image" ? "Describe an image to generate…" : mediaMode === "video" ? "Describe a short video to generate…" : mode === "council" ? "Ask the council…" : "Ask the model…"),
+    [mode, mediaMode]
   );
 
   const submitComposer = () => {
-    if (imageMode) {
+    if (mediaMode === "image") {
       void generateImage(text);
+      setText("");
+      return;
+    }
+    if (mediaMode === "video") {
+      void generateVideo(text);
       setText("");
       return;
     }
@@ -698,17 +712,35 @@ export function BottomBar() {
           <button
             className={
               "rounded-md px-3 py-1 text-xs " +
-              (imageMode
+              (mediaMode === "image"
                 ? "bg-council-blue font-semibold text-white"
                 : "border border-council-border text-council-muted hover:text-council-text")
             }
             onClick={() => {
-              toggleImageMode();
-              showNote(!imageMode ? "Image generation ON" : "Image generation OFF");
+              // cycle: off -> image -> video -> off
+              toggleMediaMode();
+              showNote(mediaMode !== "image" ? "Image generation ON" : "Image generation OFF");
             }}
             type="button"
           >
             Image Gen
+          </button>
+
+          <button
+            className={
+              "ml-2 rounded-md px-3 py-1 text-xs " +
+              (mediaMode === "video"
+                ? "bg-purple-600 text-white font-semibold"
+                : "border border-council-border text-council-muted hover:text-council-text")
+            }
+            onClick={() => {
+              // manually set to video (so user can directly enable video)
+              setMediaMode(mediaMode === "video" ? "off" : "video");
+              showNote(mediaMode !== "video" ? "Video generation ON" : "Video generation OFF");
+            }}
+            type="button"
+          >
+            Video Gen
           </button>
 
           <div className="mx-2 h-5 w-px bg-council-border" />

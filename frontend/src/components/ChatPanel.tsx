@@ -1,5 +1,6 @@
-import { useMemo } from "react";
+import { useMemo, useCallback, useState } from "react";
 import { useCouncilStore } from "../store/councilStore";
+import { useImageStore } from "../stores/imageStore";
 import { ModelResponseCard } from "./ModelResponseCard";
 import { ImageMessage } from "./ImageMessage";
 import { VerificationBadge } from "./VerificationBadge";
@@ -7,6 +8,7 @@ import { VisionMode } from "./VisionMode";
 
 export function ChatPanel() {
   const { activeSessionId, messages, models, markVerdict, councilType } = useCouncilStore();
+  const { videoProgressText, videoGenerating } = useImageStore();
 
   const sessionMessages = useMemo(
     () =>
@@ -47,6 +49,19 @@ export function ChatPanel() {
     return result;
   }, [sessionMessages]);
 
+  // Collect IDs of model messages that are rendered inside rounds so we can
+  // also render any standalone `video_gen` messages that don't have a user
+  // prompt (video generation flow intentionally omits a `user` message).
+  const renderedModelIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const round of rounds) {
+      for (const m of round.modelById.values()) ids.add(m.id);
+    }
+    return ids;
+  }, [rounds]);
+
+  // video modal removed: video generation now handled via BottomBar mediaMode
+
   return (
     <section className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center justify-between border-b border-council-border px-5 py-4">
@@ -62,6 +77,7 @@ export function ChatPanel() {
         <div className="flex items-center gap-3">
           <VerificationBadge />
           <VisionMode />
+          {/* Video generation integrated into BottomBar (Image/Video Gen toggles) */}
           <span className="rounded-full border border-council-border px-3 py-1 text-xs text-council-muted">
             {models.filter((m) => m.status === "processing").length ? "GENERATING" : "IDLE"}
           </span>
@@ -143,25 +159,74 @@ export function ChatPanel() {
                 })()}
 
                 {(() => {
-                  const img = round.modelById.get("image_gen");
+                  // Support both image and video generation messages (image_gen / video_gen)
+                  const img = round.modelById.get("image_gen") || round.modelById.get("video_gen");
                   if (!img) return null;
                   if (img.imageDataUrl)
                     return <ImageMessage dataUrl={img.imageDataUrl} title="Generated Image" />;
+                  if ((img as any).resultUrl)
+                    return (
+                      <div className="rounded-xl border border-council-border bg-black/20 p-4">
+                        <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
+                          Generated Video
+                        </div>
+                        <div>
+                          <video src={(img as any).resultUrl} controls width={480} />
+                          <div className="mt-2 text-sm text-council-muted">
+                            <a href={(img as any).resultUrl} download className="text-blue-500">Download</a>
+                          </div>
+                        </div>
+                      </div>
+                    );
                   if (!img.text?.trim()) return null;
                   return (
                     <div className="rounded-xl border border-council-border bg-black/20 p-4">
                       <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
-                        Image Generation
+                        {img.modelId === "video_gen" ? "Video Generation" : "Image Generation"}
                       </div>
                       <div className="whitespace-pre-wrap text-sm leading-relaxed">{img.text}</div>
+                      {img.modelId === "video_gen" && videoGenerating && videoProgressText ? (
+                        <div className="mt-2 text-sm text-council-muted">{videoProgressText}</div>
+                      ) : null}
                     </div>
                   );
                 })()}
               </div>
             ))
           )}
+          {/* Render standalone video messages (no user prompt round) so the
+              placeholder and progress are visible immediately when video gen
+              is triggered without adding a user message. */}
+          {sessionMessages
+            .filter((m) => m.role === "model" && m.modelId === "video_gen" && !renderedModelIds.has(m.id))
+            .map((img) => {
+              const resultUrl = (img as any).resultUrl || (img as any).result_url || (img as any).url;
+              return (
+                <div key={img.id} className="rounded-xl border border-council-border bg-black/20 p-4">
+                  <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
+                    Video Generation
+                  </div>
+                  {img.imageDataUrl ? (
+                    <div className="mt-3">
+                      <ImageMessage dataUrl={img.imageDataUrl} title="Generated Image" />
+                    </div>
+                  ) : resultUrl ? (
+                    <div>
+                      <video src={resultUrl} controls width={640} />
+                      <div className="mt-2 text-sm text-council-muted">
+                        <a href={resultUrl} download className="text-blue-500">Download</a>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="whitespace-pre-wrap text-sm leading-relaxed">{img.text}</div>
+                  )}
+                </div>
+              );
+            })}
         </div>
       </div>
+
+      {/* video modal removed; Video generation uses the same composer (BottomBar) */}
     </section>
   );
 }
