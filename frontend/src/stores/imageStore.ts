@@ -53,6 +53,17 @@ type ImageState = {
   generating: boolean;
   progressText: string | null;
   error: string | null;
+  
+  // unified media mode: 'off' | 'image' | 'video'
+  mediaMode: "off" | "image" | "video";
+  setMediaMode: (m: "off" | "image" | "video") => void;
+  toggleMediaMode: () => void;
+  
+  // video-specific state
+  videoGenerating: boolean;
+  videoProgressText: string | null;
+  videoError: string | null;
+  generateVideo: (prompt: string) => Promise<void>;
 
   setEnabled: (v: boolean) => void;
   toggleEnabled: () => void;
@@ -69,6 +80,13 @@ export const useImageStore = create<ImageState>((set, get) => ({
   generating: false,
   progressText: null,
   error: null,
+  mediaMode: "off",
+  setMediaMode: (m) => set({ mediaMode: m }),
+  toggleMediaMode: () => set((s) => ({ mediaMode: s.mediaMode === "image" ? "video" : s.mediaMode === "video" ? "off" : "image" })),
+  
+  videoGenerating: false,
+  videoProgressText: null,
+  videoError: null,
 
   setEnabled: (v) => set({ enabled: v }),
   toggleEnabled: () => set((s) => ({ enabled: !s.enabled })),
@@ -230,8 +248,7 @@ export const useImageStore = create<ImageState>((set, get) => ({
               return;
             }
             resolve();
-          } catch (e) {
-            es!.close();
+          } catch (e) {            try { if (typeof pollId === 'number') clearInterval(pollId); } catch {}            es!.close();
             es = null;
             set({ generating: false, progressText: null });
             reject(e);
@@ -261,6 +278,247 @@ export const useImageStore = create<ImageState>((set, get) => ({
       } catch {
         // ignore
       }
+    }
+  },
+  generateVideo: async (rawPrompt) => {
+    const prompt = (rawPrompt || "").trim();
+    if (!prompt) {
+      set({ videoError: "Prompt is required", videoProgressText: null });
+      return;
+    }
+
+    console.log("[Video] Starting video generation with prompt:", prompt);
+    const council = useCouncilStore.getState();
+    const sessionId = council.activeSessionId;
+
+    const videoMessageId = uid("vid");
+    const placeholder: ChatMessage = {
+      id: videoMessageId,
+      sessionId,
+      role: "model",
+      modelId: "video_gen",
+      createdAtIso: nowIso(),
+      text: `Generating short video…`,
+      contentType: "video",
+    };
+
+    // Do NOT add a `user` role message to the council — video generation is driven
+    // directly from the prompt and should not trigger the council flow.
+    useCouncilStore.setState((s) => ({ messages: [...s.messages, placeholder] }));
+
+    set({ videoGenerating: true, videoError: null, videoProgressText: "Starting…" });
+
+    let es: EventSource | null = null;
+    try {
+      // Start job on backend
+      const mod = await import("../services/ollama");
+      console.log("[Video] Calling startVideoGeneration...");
+      const start = await mod.startVideoGeneration({ prompt, timeoutMs: 600_000 });
+      console.log("[Video] Got job_id:", start.job_id);
+      console.log("[Video] Opening EventSource stream...");
+      es = mod.openVideoGenerationStream(start.job_id);
+      console.log("[Video] EventSource created:", es?.url);
+
+      await new Promise<void>((resolve, reject) => {
+        let isResolved = false;
+        // Polling fallback: periodically check job status in case SSE fails to deliver.
+        let pollId: number | null = null;
+        const startStatusPoll = () => {
+          try {
+            const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
+            pollId = window.setInterval(async () => {
+              if (isResolved) {
+                if (pollId !== null) {
+                  clearInterval(pollId);
+                }
+                return;
+              }
+              try {
+                const r = await fetch(`${backendBase}/api/video/status/?id=${encodeURIComponent(start.job_id)}`);
+                if (!r.ok) return;
+                const j = await r.json();
+                if (j.status === "complete" && j.result_url) {
+                  let url = j.result_url;
+                  if (typeof url === "string" && url.startsWith("/media/")) url = backendBase.replace(/\/+$/u, "") + url;
+                  useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Generated video`, resultUrl: url } : m)) }));
+                  isResolved = true;
+                  try { es!.close(); } catch {}
+                  if (pollId !== null) clearInterval(pollId);
+                  resolve();
+                } else if (j.status === "failed") {
+                  const msg = j.error || "Video generation failed";
+                  set({ videoError: msg, videoProgressText: null });
+                  useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Error: ${msg}` } : m)) }));
+                  try { es!.close(); } catch {}
+                  if (pollId !== null) clearInterval(pollId);
+                  set({ videoGenerating: false });
+                  reject(new Error(msg));
+                }
+              } catch (err) {
+                // ignore network errors; we'll try again
+              }
+            }, 700);
+          } catch (e) {
+            // ignore
+          }
+        };
+        startStatusPoll();
+
+        es!.addEventListener("start", () => {
+          set({ videoProgressText: "Running…" });
+        });
+
+        es!.addEventListener("progress", (evt) => {
+          try {
+            const data = JSON.parse((evt as MessageEvent).data || "{}");
+            console.log("[Video] Progress event:", data);
+            // Support different backends: some publish `pct` (0..1), others `percent` (0..100).
+            let rawPct: number | null = null;
+            if (typeof data?.pct === "number") rawPct = data.pct;
+            else if (typeof data?.percent === "number") rawPct = data.percent;
+
+            let pct: number | null = null;
+            if (rawPct !== null) {
+              // Normalize to 0..100 integer for display
+              pct = rawPct <= 1 ? Math.round(rawPct * 100) : Math.round(rawPct);
+            }
+
+            const status = (data?.status as string) || (data?.message as string) || "running";
+            const msg = pct !== null ? `${status} (${pct}%)` : status;
+            set({ videoProgressText: msg });
+            useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Generating short video…\n${msg}` } : m)) }));
+          } catch {
+            // ignore malformed progress payloads
+          }
+        });
+
+        es!.addEventListener("complete", (evt) => {
+          try {
+            console.log("[Video] Complete event received");
+            const data = JSON.parse((evt as MessageEvent).data);
+            console.log("[Video] Complete data:", data);
+            let url = data?.result_url || data?.resultUrl || data?.url;
+            es!.close();
+            es = null;
+            set({ videoGenerating: false, videoProgressText: null });
+            if (url) {
+              // In development the backend serves media at a different origin
+              // than the Vite dev server. Normalize `/media/...` paths to the
+              // backend base URL so the <video> element can fetch them.
+              try {
+                const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
+                if (typeof url === "string" && url.startsWith("/media/")) {
+                  // Avoid double-slash when backendBase already has a trailing slash
+                  url = backendBase.replace(/\/+$/u, "") + url;
+                }
+              } catch {
+                // ignore env resolution errors and use the raw url
+              }
+
+              console.log("[Video] Final URL:", url);
+              useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Generated video`, resultUrl: url } : m)) }));
+              isResolved = true;
+              try { if (typeof pollId === 'number') clearInterval(pollId); } catch {}
+              resolve();
+              return;
+            }
+            reject(new Error("Video generation ended without a result"));
+          } catch (e) {
+            console.error("[Video] Error in complete handler:", e);
+            es!.close();
+            es = null;
+            set({ videoGenerating: false, videoProgressText: null });
+            reject(e);
+          }
+        });
+
+        es!.addEventListener("error", (evt) => {
+          // Only handle as error if we haven't already resolved
+          if (isResolved) {
+            console.log("[Video] Error event after completion (expected) - ignoring");
+            try {
+              es!.close();
+            } catch {}
+            es = null;
+            return;
+          }
+
+          console.error("[Video] EventSource error:", evt);
+
+          // Try a backend status check before failing: sometimes EventSource
+          // can error after the backend actually finished (race/timing). If the
+          // job completed on the server, treat as success; otherwise surface the error.
+          (async () => {
+            try {
+              const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
+              const statusRes = await fetch(`${backendBase}/api/video/status/?id=${encodeURIComponent(start.job_id)}`);
+              if (statusRes.ok) {
+                const statusJson = await statusRes.json();
+                if (statusJson.status === "complete" && statusJson.result_url) {
+                  // Normalize URL as in complete handler
+                  let url = statusJson.result_url;
+                  if (typeof url === "string" && url.startsWith("/media/")) {
+                    url = backendBase.replace(/\/+$/u, "") + url;
+                  }
+                  useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Generated video`, resultUrl: url } : m)) }));
+                  isResolved = true;
+                  try {
+                    es!.close();
+                  } catch {}
+                  es = null;
+                  resolve();
+                  return;
+                }
+                if (statusJson.status === "failed") {
+                  const msg = statusJson.error || "Video generation failed";
+                  set({ videoError: msg, videoProgressText: null });
+                  useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Error: ${msg}` } : m)) }));
+                  try {
+                    es!.close();
+                  } catch {}
+                  es = null;
+                  set({ videoGenerating: false });
+                  reject(new Error(msg));
+                  return;
+                }
+              }
+            } catch (e) {
+              console.error("[Video] status check failed:", e);
+            }
+
+            // Fallback: treat as connection error
+            try {
+              const data = JSON.parse((evt as MessageEvent).data || "{}");
+              const msg = data?.error || "Video generation failed";
+              set({ videoError: msg, videoProgressText: null });
+              useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Error: ${msg}` } : m)) }));
+            } catch {
+              set({ videoError: "Video generation failed", videoProgressText: null });
+              useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Error: Video generation failed` } : m)) }));
+            }
+            try { if (typeof pollId === 'number') clearInterval(pollId); } catch {}
+            try {
+              es!.close();
+            } catch {}
+            es = null;
+            set({ videoGenerating: false });
+            reject(new Error("Video generation error"));
+          })();
+        });
+      });
+    } catch (err) {
+      console.error("[Video] generateVideo error:", err);
+      try { if (typeof pollId === 'number') clearInterval(pollId); } catch {}
+      const msg = err instanceof Error ? err.message : "Video generation failed";
+      set((s) => ({ videoGenerating: false, videoError: s.videoError || msg, videoProgressText: null }));
+      useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === ("vid") ? { ...m, text: `Error: ${msg}` } : m)) }));
+    } finally {
+      try {
+        if (typeof pollId === 'number') clearInterval(pollId);
+      } catch {}
+      try {
+        es?.close();
+      } catch {}
     }
   },
 }));

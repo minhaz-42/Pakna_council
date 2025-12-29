@@ -63,3 +63,39 @@ export async function startImageGeneration(
 export function openImageGenerationStream(id: string): EventSource {
   return new EventSource(`/api/image/generate/stream/?id=${encodeURIComponent(id)}`);
 }
+
+export type VideoGenerateStartRequest = {
+  prompt: string;
+  backend?: string;
+  params?: Record<string, any>;
+  timeoutMs?: number;
+};
+
+export type VideoGenerateStartResponse = { job_id: string };
+
+export async function startVideoGeneration(
+  req: VideoGenerateStartRequest
+): Promise<VideoGenerateStartResponse> {
+  const authToken = (globalThis as any).__PAKNA_STORE__?.getState?.()?.authToken;
+  const headers: Record<string,string> = { "Content-Type": "application/json" };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+  const res = await fetch("/api/video/start/", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(req),
+  });
+
+  const payload = await res.json().catch(() => null);
+  if (!res.ok || !payload?.job_id) {
+    const msg = payload?.error || payload?.details || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return payload as VideoGenerateStartResponse;
+}
+
+export function openVideoGenerationStream(jobId: string): EventSource {
+  // EventSource doesn't use Vite proxy, so we must use the full backend URL
+  const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
+  const url = `${backendBase}/api/video/stream/?id=${encodeURIComponent(jobId)}`;
+  return new EventSource(url);
+}

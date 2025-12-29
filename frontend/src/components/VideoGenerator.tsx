@@ -1,0 +1,119 @@
+import React, {useState, useRef} from "react";
+
+type ProgressEvent = {
+  percent?: number;
+  message?: string;
+  raw?: string;
+  result_url?: string;
+};
+
+export default function VideoGenerator() {
+  const [prompt, setPrompt] = useState("");
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [progress, setProgress] = useState<number>(0);
+  const [resultUrl, setResultUrl] = useState<string | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
+
+  const start = async () => {
+    const res = await fetch("/api/video/start/", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({prompt}),
+    });
+    if (!res.ok) {
+      setStatus("error: failed to start");
+      return;
+    }
+    const body = await res.json();
+    setJobId(body.job_id);
+    setStatus("planning");
+    const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
+    const es = new EventSource(`${backendBase}/api/video/stream/?id=${encodeURIComponent(body.job_id)}`);
+    eventSourceRef.current = es;
+    es.onmessage = (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        // backend may wrap the published JSON as { raw: "{\\\"event\\\":...}" }
+        // or as { event:..., payload:... }
+        let msg: any = null;
+        if (d.payload !== undefined) {
+          msg = typeof d.payload === 'string' ? JSON.parse(d.payload) : d.payload;
+        } else if (d.raw !== undefined) {
+          try {
+            msg = JSON.parse(d.raw);
+          } catch (e2) {
+            // raw might already be an object-like string
+            msg = d.raw;
+          }
+        } else {
+          msg = d;
+        }
+
+        const ev = msg?.event || d?.event;
+        const payload = msg?.payload || msg;
+
+        if (ev === "plan" || ev === "prompt") {
+          setStatus(ev);
+        }
+        if (payload && typeof payload === 'object' && payload.percent !== undefined) {
+          setProgress(payload.percent ?? 0);
+          setStatus("running");
+        }
+        if (payload && payload.result_url) {
+          setResultUrl(payload.result_url);
+          setStatus("complete");
+          es.close();
+        }
+      } catch (err) {
+        // best-effort: ignore parse errors
+      }
+    };
+    es.onerror = async () => {
+      try {
+        // Check backend status before assuming failure
+        const statusRes = await fetch(`${backendBase}/api/video/status/?id=${encodeURIComponent(body.job_id)}`);
+        if (statusRes.ok) {
+          const statusJson = await statusRes.json();
+          if (statusJson.status === 'complete' && statusJson.result_url) {
+            const resolved = typeof statusJson.result_url === 'string' && statusJson.result_url.startsWith('/media/') ? backendBase.replace(/\/+$/u, '') + statusJson.result_url : statusJson.result_url;
+            setResultUrl(resolved);
+            setStatus('complete');
+            try { es.close(); } catch {}
+            return;
+          }
+          if (statusJson.status === 'failed') {
+            setStatus('error');
+            try { es.close(); } catch {}
+            return;
+          }
+        }
+      } catch (e) {
+        console.error('[VideoGenerator] onerror status check failed', e);
+      }
+      setStatus((s) => (s === "complete" ? s : "disconnected"));
+    };
+  };
+
+  return (
+    <div className="p-4">
+      <h3 className="text-lg font-semibold">Generate Short AI Video</h3>
+      <textarea className="w-full border p-2" rows={3} value={prompt} onChange={(e)=>setPrompt(e.target.value)} placeholder="Describe the short video..." />
+      <div className="mt-2">
+        <button className="px-4 py-2 bg-blue-600 text-white" onClick={start}>Start</button>
+      </div>
+      <div className="mt-4">
+        <div>Status: {status ?? "idle"}</div>
+        <div>Progress: {progress}%</div>
+        {resultUrl && (
+          <div className="mt-2">
+            <video src={resultUrl} controls width={480} />
+            <div>
+              <a href={resultUrl} download className="text-sm text-blue-600">Download</a>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
