@@ -1,4 +1,5 @@
 import json
+import threading
 from django.http import StreamingHttpResponse, JsonResponse, HttpResponseBadRequest
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
@@ -17,8 +18,15 @@ class StartVideoView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         job = VideoJob.objects.create(prompt=data.get("prompt"), backend=data.get("backend", "runpod"), params=data.get("user_params", {}))
-        # enqueue async pipeline
-        video_pipeline.delay(str(job.id))
+
+        # Enqueue async pipeline when Celery is available; otherwise run in a background thread.
+        job_id = str(job.id)
+        delay = getattr(video_pipeline, "delay", None)
+        if callable(delay):
+            delay(job_id)
+        else:
+            t = threading.Thread(target=video_pipeline, args=(job_id,), daemon=True)
+            t.start()
         return JsonResponse({"job_id": str(job.id)}, status=202)
 
 
@@ -26,8 +34,17 @@ def sse_stream_generator(job_id: str):
     import time
     
     channel = f"video:job:{job_id}"
-    pubsub = redis_client.pubsub()
-    pubsub.subscribe(channel)
+    pubsub = None
+    use_redis = False
+    if redis_client is not None:
+        try:
+            pubsub = redis_client.pubsub()
+            pubsub.subscribe(channel)
+            use_redis = True
+        except Exception:
+            # Redis is optional; fall back to DB polling.
+            pubsub = None
+            use_redis = False
     last_db_check = time.time()
     
     try:
@@ -43,9 +60,15 @@ def sse_stream_generator(job_id: str):
         except VideoJob.DoesNotExist:
             pass
         
-        # Listen for real-time updates using get_message with polling
+        # Listen for real-time updates using Redis when available; otherwise poll DB.
         while True:
-            message = pubsub.get_message(ignore_subscribe_messages=True)
+            message = None
+            if use_redis and pubsub is not None:
+                try:
+                    message = pubsub.get_message(ignore_subscribe_messages=True)
+                except Exception:
+                    message = None
+                    use_redis = False
             
             if message is None:
                 # No message: periodic DB fallback check (every 0.5s)
@@ -54,6 +77,17 @@ def sse_stream_generator(job_id: str):
                     last_db_check = now
                     try:
                         job = VideoJob.objects.get(id=job_id)
+                        # Provide lightweight progress updates from DB when available
+                        if job.status in ("planning", "submitted", "running"):
+                            payload = {"status": job.status}
+                            if isinstance(job.params, dict):
+                                pct = job.params.get("progress_percent")
+                                msg = job.params.get("progress_message")
+                                if pct is not None:
+                                    payload["percent"] = pct
+                                if msg:
+                                    payload["message"] = msg
+                            yield format_sse("progress", payload)
                         if job.status == "complete" and job.result_url:
                             yield format_sse("complete", {"result_url": job.result_url})
                             return
@@ -83,7 +117,11 @@ def sse_stream_generator(job_id: str):
             except Exception:
                 yield format_sse("message", {"raw": payload})
     finally:
-        pubsub.unsubscribe(channel)
+        if pubsub is not None:
+            try:
+                pubsub.unsubscribe(channel)
+            except Exception:
+                pass
 
 
 def stream_view(request):

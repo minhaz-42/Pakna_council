@@ -41,6 +41,25 @@ except Exception:
 def publish_event(job_id: str, event: str, payload: Dict[str, Any], event_id: str | None = None):
     channel = f"video:job:{job_id}"
     msg = {"event": event, "payload": payload, "timestamp": timezone.now().isoformat()}
+
+    # Best-effort: persist progress into DB so the SSE fallback (DB polling) can show updates
+    # even when Redis isn't available.
+    try:
+        job = VideoJob.objects.filter(id=job_id).first()
+        if job is not None:
+            params = job.params if isinstance(job.params, dict) else {}
+            if isinstance(payload, dict):
+                if "percent" in payload and payload.get("percent") is not None:
+                    params["progress_percent"] = payload.get("percent")
+                if "message" in payload and payload.get("message"):
+                    params["progress_message"] = payload.get("message")
+                if "status" in payload and payload.get("status"):
+                    params["progress_status"] = payload.get("status")
+            job.params = params
+            job.save(update_fields=["params", "updated_at"])
+    except Exception:
+        pass
+
     try:
         redis_client.publish(channel, json.dumps(msg, default=str))
     except Exception:
@@ -225,7 +244,9 @@ def video_pipeline(self, job_id: str):
 
                 if backend == "frames":
                     # publish complete with a media URL path
-                    result_url = f"{getattr(settings, 'MEDIA_URL', '/media/') }videos/{job.id}/output.mp4"
+                    media_url = getattr(settings, "MEDIA_URL", "/media/")
+                    media_url = media_url if media_url.endswith("/") else (media_url + "/")
+                    result_url = f"{media_url}videos/{job.id}/output.mp4"
                     job.result_url = result_url
                     job.status = "complete"
                     job.save(update_fields=["result_url", "status"])
@@ -236,6 +257,12 @@ def video_pipeline(self, job_id: str):
                 # fall through to other backends
 
         # default: RunPod adapter / simulator
+        if RunPodAdapter is None:
+            raise RuntimeError(
+                "VIDEO_BACKEND is set to 'runpod' but RunPod adapter is unavailable. "
+                "Either set backend='frames' (local), or configure RUNPOD_API_URL, or install missing dependencies."
+            )
+
         adapter = RunPodAdapter(api_key=os.environ.get("RUNPOD_API_KEY"))
         handle = adapter.start_generation(str(job.id), final_prompt, params)
 
