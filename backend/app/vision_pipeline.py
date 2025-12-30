@@ -262,13 +262,16 @@ class MotionDetector:
 
         # Compute absolute difference
         diff = cv2.absdiff(gray1, gray2)
-        
-        # Apply Gaussian blur to reduce noise
-        blurred = cv2.GaussianBlur(diff, (5, 5), 0)
-        
-        # Compute magnitude
-        motion_magnitude = np.mean(blurred) / 255.0  # normalize to 0-1
-        motion_detected = motion_magnitude * 255 > threshold
+
+        # Compute magnitude from the raw diff.
+        # A plain mean is often too small when motion is localized (e.g., a moving object
+        # that occupies a small fraction of the frame). To make the score more sensitive
+        # to localized motion, compute the mean of the top 10% pixel differences.
+        diff_flat = diff.reshape(-1)
+        k = max(1, int(diff_flat.size * 0.10))
+        topk = np.partition(diff_flat, diff_flat.size - k)[-k:]
+        motion_magnitude = float(np.mean(topk) / 255.0)
+        motion_detected = bool((motion_magnitude * 255.0) > threshold)
 
         return motion_detected, motion_magnitude
 
