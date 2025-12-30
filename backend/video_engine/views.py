@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 from django.http import StreamingHttpResponse, JsonResponse, HttpResponseBadRequest
 from rest_framework.views import APIView
@@ -21,8 +22,9 @@ class StartVideoView(APIView):
 
         # Enqueue async pipeline when Celery is available; otherwise run in a background thread.
         job_id = str(job.id)
+        use_celery = os.getenv("VIDEO_USE_CELERY", "false").lower() in {"1", "true", "yes", "on"}
         delay = getattr(video_pipeline, "delay", None)
-        if callable(delay):
+        if use_celery and callable(delay):
             delay(job_id)
         else:
             t = threading.Thread(target=video_pipeline, args=(job_id,), daemon=True)
