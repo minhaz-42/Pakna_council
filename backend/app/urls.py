@@ -21,7 +21,7 @@ urlpatterns = [
     path("api/math-council/stream/", views.math_council_stream, name="math-council-stream"),
 
     path("api/vision/upload/", views.vision_upload, name="vision-upload"),
-
+    
     # Authentication
     path("api/auth/register/", views.api_register, name="api-register"),
     path("api/auth/login/", views.api_login, name="api-login"),
@@ -39,6 +39,44 @@ urlpatterns = [
     re_path(r"^(?P<path>favicon\.ico|vite\.svg)$", views.frontend_root_file, name="frontend-root-file"),
 
     path("", views.spa_index, name="spa"),
-    # Catch-all for client-side SPA routes (serve index.html for paths like /app, /app/anything)
+]
+
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+
+
+def _vision_wrapper(view_name):
+    """Wrapper that defers importing vision code until request time.
+
+    Keeps URLs registered even when optional vision deps are missing.
+    """
+
+    @csrf_exempt
+    def _view(request, *args, **kwargs):
+        try:
+            from . import vision_views
+        except Exception:
+            return JsonResponse(
+                {
+                    "error": "Vision pipeline dependencies not installed. Install with: pip install opencv-python ultralytics torch torchvision numpy"
+                },
+                status=503,
+            )
+
+        view = getattr(vision_views, view_name)
+        return view(request, *args, **kwargs)
+
+    return _view
+
+
+# Register vision routes before SPA catch-all so they are matched first
+urlpatterns += [
+    path("api/vision/analyze/start/", _vision_wrapper("vision_analyze_start"), name="vision-analyze-start"),
+    path("api/vision/analyze/status/", _vision_wrapper("vision_analyze_status"), name="vision-analyze-status"),
+    path("api/vision/analyze/result/", _vision_wrapper("vision_analyze_result"), name="vision-analyze-result"),
+]
+
+# Catch-all for client-side SPA routes (serve index.html for paths like /app, /app/anything)
+urlpatterns += [
     re_path(r"^(?P<path>.*)$", views.spa_index, name="spa-catchall"),
 ]

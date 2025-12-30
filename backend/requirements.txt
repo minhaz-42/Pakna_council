@@ -13,3 +13,9 @@ redis>=4.5.0
 django-redis>=5.2.0
 boto3>=1.28.0
 redis[async]>=4.5.0
+# Computer vision dependencies (optional - comment out to run without vision features)
+# opencv-python==4.10.0.84
+# ultralytics==8.3.0
+# numpy==2.3.0
+# torch==2.4.0
+# torchvision==0.19.0

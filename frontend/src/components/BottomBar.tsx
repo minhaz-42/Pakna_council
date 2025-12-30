@@ -821,6 +821,14 @@ export function BottomBar() {
             Regenerate
           </button>
 
+          <button
+            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
+            onClick={() => useCouncilStore.getState().setView("vision")}
+            type="button"
+          >
+            Vision Pipeline
+          </button>
+
           {imageMode ? (
             <select
               value={imageModelTag}

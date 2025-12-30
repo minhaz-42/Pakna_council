@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./styles.css";
 import { useCouncilStore } from "./store/councilStore";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
 function Root() {
   const setHasHydrated = useCouncilStore((s) => s.setHasHydrated);
@@ -45,6 +46,8 @@ function Root() {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <Root />
+    <ErrorBoundary>
+      <Root />
+    </ErrorBoundary>
   </React.StrictMode>
 );

@@ -3,17 +3,39 @@ import time
 import os
 from typing import Dict, Any
 import requests
-from celery import shared_task
 from django.utils import timezone
-from redis import Redis
-from .models import VideoJob
 from django.conf import settings
 
-from .adapters.runpod import RunPodAdapter
+try:
+    from redis import Redis
+    REDIS_AVAILABLE = True
+except ImportError:
+    REDIS_AVAILABLE = False
+    Redis = None
+
+try:
+    from celery import shared_task
+    CELERY_AVAILABLE = True
+except ImportError:
+    CELERY_AVAILABLE = False
+    # Provide a no-op decorator
+    def shared_task(*args, **kwargs):
+        def decorator(func):
+            return func
+        return decorator
+
+try:
+    from .adapters.runpod import RunPodAdapter
+except ImportError:
+    RunPodAdapter = None
 
 # Redis client for pub/sub; can be overridden in tests by monkeypatching `publish_event`.
 _REDIS_URL = getattr(settings, "REDIS_URL", os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
-redis_client = Redis.from_url(_REDIS_URL)
+try:
+    from .models import VideoJob
+    redis_client = Redis.from_url(_REDIS_URL) if REDIS_AVAILABLE else None
+except Exception:
+    redis_client = None
 
 
 def publish_event(job_id: str, event: str, payload: Dict[str, Any], event_id: str | None = None):

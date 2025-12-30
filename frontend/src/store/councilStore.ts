@@ -147,8 +147,8 @@ type CouncilState = {
   regenerateLastPrompt: () => void;
   markVerdict: (messageId: string, verdict: Verdict) => void;
   // Simple auth & routing for landing/login/register
-  view: "landing" | "login" | "register" | "chat";
-  setView: (v: "landing" | "login" | "register" | "chat") => void;
+  view: "landing" | "login" | "register" | "chat" | "vision";
+  setView: (v: "landing" | "login" | "register" | "chat" | "vision") => void;
   user: { id: string; username: string } | null;
   login: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   register: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;

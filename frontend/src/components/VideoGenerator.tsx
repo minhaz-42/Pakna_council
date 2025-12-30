@@ -16,6 +16,15 @@ export default function VideoGenerator() {
   const eventSourceRef = useRef<EventSource | null>(null);
 
   const start = async () => {
+    // Reset state for new job
+    setJobId(null);
+    setStatus(null);
+    setProgress(0);
+    setResultUrl(null);
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+    }
+
     const res = await fetch("/api/video/start/", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
@@ -95,12 +104,44 @@ export default function VideoGenerator() {
     };
   };
 
+  const reset = () => {
+    setPrompt("");
+    setJobId(null);
+    setStatus(null);
+    setProgress(0);
+    setResultUrl(null);
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+    }
+  };
+
   return (
     <div className="p-4">
       <h3 className="text-lg font-semibold">Generate Short AI Video</h3>
-      <textarea className="w-full border p-2" rows={3} value={prompt} onChange={(e)=>setPrompt(e.target.value)} placeholder="Describe the short video..." />
-      <div className="mt-2">
-        <button className="px-4 py-2 bg-blue-600 text-white" onClick={start}>Start</button>
+      <textarea 
+        className="w-full border p-2" 
+        rows={3} 
+        value={prompt} 
+        onChange={(e)=>setPrompt(e.target.value)} 
+        placeholder="Describe the short video..." 
+        disabled={status !== null && status !== "complete" && status !== "error"}
+      />
+      <div className="mt-2 flex gap-2">
+        <button 
+          className="px-4 py-2 bg-blue-600 text-white disabled:bg-gray-400" 
+          onClick={start}
+          disabled={!prompt.trim() || (status !== null && status !== "complete" && status !== "error")}
+        >
+          {status === null ? "Start" : "Start New"}
+        </button>
+        {(status === "complete" || status?.startsWith("error")) && (
+          <button 
+            className="px-4 py-2 bg-gray-600 text-white hover:bg-gray-700" 
+            onClick={reset}
+          >
+            Clear
+          </button>
+        )}
       </div>
       <div className="mt-4">
         <div>Status: {status ?? "idle"}</div>

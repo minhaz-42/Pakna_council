@@ -116,6 +116,55 @@ class RagIndex(models.Model):
     truncated = models.BooleanField(default=False)
 
 
+class VisionAnalysisJob(models.Model):
+    """Vision pipeline job for video analysis and generation."""
+    
+    STATUS_CHOICES = [
+        ("queued", "Queued"),
+        ("extracting", "Extracting frames"),
+        ("analyzing", "Analyzing frames"),
+        ("generating", "Generating video"),
+        ("complete", "Complete"),
+        ("failed", "Failed"),
+        ("cancelled", "Cancelled"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True
+    )
+    
+    # Input video
+    video_file = models.FileField(upload_to="vision_inputs/", null=True, blank=True)
+    video_source = models.CharField(
+        max_length=20,
+        choices=[("upload", "Upload"), ("webcam", "Webcam")],
+        default="upload"
+    )
+    
+    # Parameters
+    target_fps = models.FloatField(default=15.0)
+    max_duration = models.FloatField(default=10.0)  # seconds
+    enable_yolo = models.BooleanField(default=True)
+    annotate_output = models.BooleanField(default=True)
+    interpolate_frames = models.BooleanField(default=False)
+    
+    # Status & results
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default="queued")
+    analysis_result = models.JSONField(null=True, blank=True)
+    output_video = models.FileField(upload_to="vision_outputs/", null=True, blank=True)
+    error = models.TextField(null=True, blank=True)
+    
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return f"VisionJob {self.id} ({self.status})"
+
+
 class UserProfile(models.Model):
     """Optional per-user profile metadata. Kept independent of auth
     implementation details so importing this model doesn't force auth changes.
