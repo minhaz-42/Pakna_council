@@ -9,7 +9,8 @@ Pakna Council is a web-based multi-model "AI Council" that runs local models via
 - **Dual Council Types**: 
   - **General Council**: For general questions and discussions
   - **Math Council**: Specialized for math and coding problems
-- **Vision Support**: Image upload + live camera motion detection (requires vision model)
+- **Vision Support**: Image upload + live webcam capture with motion detection (requires vision model)
+- **Video Generation**: Generate AI videos from text prompts with streaming progress
 - **Image Generation**: Stable Diffusion via local Automatic1111 server (SSE progress)
 - **RAG Directory Indexing**: Optional document indexing for context-aware responses
 
@@ -224,6 +225,14 @@ Image generation & vision
 - `POST /api/image/generate/start/` — start image generation (returns id)
 - `GET /api/image/generate/stream/?id=<id>` — SSE progress/events for images
 - Vision endpoints accept image data URLs and return metadata/summary
+- `POST /api/vision/analyze/start/` — start vision analysis job from uploaded video or webcam
+- `GET /api/vision/analyze/status/` — check status of vision analysis job
+- `GET /api/vision/analyze/stream/` — SSE stream for vision analysis progress events
+
+Video generation
+- `POST /api/video/start/` — start video generation from text prompt
+- `GET /api/video/stream/?id=<id>` — SSE stream for video generation progress
+- `GET /api/video/status/?id=<id>` — check video generation status
 
 RAG
 - `POST /api/rag/index/` — index a directory for retrieval-augmented responses (server enforces allowlist)
@@ -281,6 +290,25 @@ npx playwright test
 - Ollama unreachable: check service status (`ollama status` / `brew services list`) and ensure `OLLAMA_BASE_URL` is correct.
 - Large model memory issues: reduce parallel models or use smaller ones. The math council config is adjustable in `backend/app/math_council_config.py`.
 - SSE auth: since EventSource cannot set headers, use `stream/start` to produce a server-verified id or authenticate via cookies.
+
+### Vision & Video Analysis
+
+#### Webcam Support
+- Automatically detects available camera devices (0-9)
+- Supports both built-in laptop cameras and external USB cameras
+- Falls back to next available camera if one is disconnected
+- Configurable capture duration and target FPS
+
+#### Frame Extraction
+- Robust frame extraction with retry logic for both file uploads and webcam
+- Codec detection and error diagnostics
+- Supports max duration limits to prevent excessive memory usage
+- Detailed logging for troubleshooting
+
+#### Common Issues
+- **"Camera not responding"**: Check if camera is connected and not in use by another application
+- **"No frames extracted"**: Verify video codec is supported (H.264, H.265, etc.) or check camera permissions
+- **Webcam lag**: Reduce target FPS or max duration in job parameters
 
 --
 
