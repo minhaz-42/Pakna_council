@@ -94,8 +94,11 @@ export async function startVideoGeneration(
 }
 
 export function openVideoGenerationStream(jobId: string): EventSource {
-  // EventSource doesn't use Vite proxy, so we must use the full backend URL
-  const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
-  const url = `${backendBase}/api/video/stream/?id=${encodeURIComponent(jobId)}`;
+  // Prefer same-origin URLs (works in production and with Vite proxy).
+  // If you deploy frontend and backend on different origins, set VITE_API_BASE.
+  const backendBase = (import.meta as any).env?.VITE_API_BASE;
+  const url = backendBase
+    ? `${backendBase}/api/video/stream/?id=${encodeURIComponent(jobId)}`
+    : `/api/video/stream/?id=${encodeURIComponent(jobId)}`;
   return new EventSource(url);
 }

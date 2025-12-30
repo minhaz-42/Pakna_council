@@ -326,7 +326,7 @@ export const useImageStore = create<ImageState>((set, get) => ({
         // Polling fallback: periodically check job status in case SSE fails to deliver.
         const startStatusPoll = () => {
           try {
-            const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
+            const backendBase = (import.meta as any).env?.VITE_API_BASE;
             pollId = window.setInterval(async () => {
               if (isResolved) {
                 if (pollId !== null) {
@@ -335,12 +335,17 @@ export const useImageStore = create<ImageState>((set, get) => ({
                 return;
               }
               try {
-                const r = await fetch(`${backendBase}/api/video/status/?id=${encodeURIComponent(start.job_id)}`);
+                const statusUrl = backendBase
+                  ? `${backendBase}/api/video/status/?id=${encodeURIComponent(start.job_id)}`
+                  : `/api/video/status/?id=${encodeURIComponent(start.job_id)}`;
+                const r = await fetch(statusUrl);
                 if (!r.ok) return;
                 const j = await r.json();
                 if (j.status === "complete" && j.result_url) {
                   let url = j.result_url;
-                  if (typeof url === "string" && url.startsWith("/media/")) url = backendBase.replace(/\/+$/u, "") + url;
+                  if (backendBase && typeof url === "string" && url.startsWith("/media/")) {
+                    url = backendBase.replace(/\/+$/u, "") + url;
+                  }
                   useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Generated video`, resultUrl: url } : m)) }));
                   isResolved = true;
                   try { es!.close(); } catch {}
@@ -407,8 +412,8 @@ export const useImageStore = create<ImageState>((set, get) => ({
               // than the Vite dev server. Normalize `/media/...` paths to the
               // backend base URL so the <video> element can fetch them.
               try {
-                const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
-                if (typeof url === "string" && url.startsWith("/media/")) {
+                const backendBase = (import.meta as any).env?.VITE_API_BASE;
+                if (backendBase && typeof url === "string" && url.startsWith("/media/")) {
                   // Avoid double-slash when backendBase already has a trailing slash
                   url = backendBase.replace(/\/+$/u, "") + url;
                 }
@@ -451,14 +456,17 @@ export const useImageStore = create<ImageState>((set, get) => ({
           // job completed on the server, treat as success; otherwise surface the error.
           (async () => {
             try {
-              const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
-              const statusRes = await fetch(`${backendBase}/api/video/status/?id=${encodeURIComponent(start.job_id)}`);
+              const backendBase = (import.meta as any).env?.VITE_API_BASE;
+              const statusUrl = backendBase
+                ? `${backendBase}/api/video/status/?id=${encodeURIComponent(start.job_id)}`
+                : `/api/video/status/?id=${encodeURIComponent(start.job_id)}`;
+              const statusRes = await fetch(statusUrl);
               if (statusRes.ok) {
                 const statusJson = await statusRes.json();
                 if (statusJson.status === "complete" && statusJson.result_url) {
                   // Normalize URL as in complete handler
                   let url = statusJson.result_url;
-                  if (typeof url === "string" && url.startsWith("/media/")) {
+                  if (backendBase && typeof url === "string" && url.startsWith("/media/")) {
                     url = backendBase.replace(/\/+$/u, "") + url;
                   }
                   useCouncilStore.setState((s) => ({ messages: s.messages.map((m) => (m.id === videoMessageId ? { ...m, text: `Generated video`, resultUrl: url } : m)) }));

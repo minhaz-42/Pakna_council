@@ -13,6 +13,7 @@ export default function VideoGenerator() {
   const [status, setStatus] = useState<string | null>(null);
   const [progress, setProgress] = useState<number>(0);
   const [resultUrl, setResultUrl] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
 
   const start = async () => {
@@ -21,6 +22,7 @@ export default function VideoGenerator() {
     setStatus(null);
     setProgress(0);
     setResultUrl(null);
+    setErrorMessage(null);
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
     }
@@ -32,13 +34,17 @@ export default function VideoGenerator() {
     });
     if (!res.ok) {
       setStatus("error: failed to start");
+      setErrorMessage("failed to start job");
       return;
     }
     const body = await res.json();
     setJobId(body.job_id);
     setStatus("planning");
-    const backendBase = (import.meta as any).env?.VITE_API_BASE || "http://localhost:8000";
-    const es = new EventSource(`${backendBase}/api/video/stream/?id=${encodeURIComponent(body.job_id)}`);
+    const backendBase = (import.meta as any).env?.VITE_API_BASE;
+    const streamUrl = backendBase
+      ? `${backendBase}/api/video/stream/?id=${encodeURIComponent(body.job_id)}`
+      : `/api/video/stream/?id=${encodeURIComponent(body.job_id)}`;
+    const es = new EventSource(streamUrl);
     eventSourceRef.current = es;
     es.onmessage = (e) => {
       try {
@@ -62,6 +68,17 @@ export default function VideoGenerator() {
         const ev = msg?.event || d?.event;
         const payload = msg?.payload || msg;
 
+        if (ev === "error") {
+          const errText =
+            (typeof payload === "object" && payload && (payload.error || payload.message))
+              ? String(payload.error || payload.message)
+              : "Video generation failed";
+          setErrorMessage(errText);
+          setStatus("error");
+          es.close();
+          return;
+        }
+
         if (ev === "plan" || ev === "prompt") {
           setStatus(ev);
         }
@@ -70,7 +87,11 @@ export default function VideoGenerator() {
           setStatus("running");
         }
         if (payload && payload.result_url) {
-          setResultUrl(payload.result_url);
+          const url =
+            backendBase && typeof payload.result_url === "string" && payload.result_url.startsWith("/media/")
+              ? backendBase.replace(/\/+$/u, "") + payload.result_url
+              : payload.result_url;
+          setResultUrl(url);
           setStatus("complete");
           es.close();
         }
@@ -81,17 +102,24 @@ export default function VideoGenerator() {
     es.onerror = async () => {
       try {
         // Check backend status before assuming failure
-        const statusRes = await fetch(`${backendBase}/api/video/status/?id=${encodeURIComponent(body.job_id)}`);
+        const statusUrl = backendBase
+          ? `${backendBase}/api/video/status/?id=${encodeURIComponent(body.job_id)}`
+          : `/api/video/status/?id=${encodeURIComponent(body.job_id)}`;
+        const statusRes = await fetch(statusUrl);
         if (statusRes.ok) {
           const statusJson = await statusRes.json();
           if (statusJson.status === 'complete' && statusJson.result_url) {
-            const resolved = typeof statusJson.result_url === 'string' && statusJson.result_url.startsWith('/media/') ? backendBase.replace(/\/+$/u, '') + statusJson.result_url : statusJson.result_url;
+            const resolved =
+              backendBase && typeof statusJson.result_url === 'string' && statusJson.result_url.startsWith('/media/')
+                ? backendBase.replace(/\/+$/u, '') + statusJson.result_url
+                : statusJson.result_url;
             setResultUrl(resolved);
             setStatus('complete');
             try { es.close(); } catch {}
             return;
           }
           if (statusJson.status === 'failed') {
+            setErrorMessage(statusJson.error || 'Video generation failed');
             setStatus('error');
             try { es.close(); } catch {}
             return;
@@ -110,6 +138,7 @@ export default function VideoGenerator() {
     setStatus(null);
     setProgress(0);
     setResultUrl(null);
+    setErrorMessage(null);
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
     }
@@ -146,6 +175,9 @@ export default function VideoGenerator() {
       <div className="mt-4">
         <div>Status: {status ?? "idle"}</div>
         <div>Progress: {progress}%</div>
+        {status === "error" && errorMessage && (
+          <div className="mt-2 text-sm text-red-700">Error: {errorMessage}</div>
+        )}
         {resultUrl && (
           <div className="mt-2">
             <video src={resultUrl} controls width={480} />

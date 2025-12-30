@@ -18,7 +18,18 @@ class StartVideoView(APIView):
         serializer = VideoStartSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        job = VideoJob.objects.create(prompt=data.get("prompt"), backend=data.get("backend", "runpod"), params=data.get("user_params", {}))
+        requested_backend = (data.get("backend") or "").strip() or os.environ.get("VIDEO_BACKEND", "frames")
+
+        params = data.get("user_params", {}) or {}
+        # Promote common knobs into params for the pipeline
+        if data.get("duration") is not None:
+            params["duration"] = data.get("duration")
+        if data.get("fps") is not None:
+            params["fps"] = data.get("fps")
+        if data.get("resolution") is not None:
+            params["resolution"] = data.get("resolution")
+
+        job = VideoJob.objects.create(prompt=data.get("prompt"), backend=requested_backend, params=params)
 
         # Enqueue async pipeline when Celery is available; otherwise run in a background thread.
         job_id = str(job.id)

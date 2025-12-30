@@ -3,7 +3,7 @@ from rest_framework import serializers
 
 class VideoStartSerializer(serializers.Serializer):
     prompt = serializers.CharField()
-    backend = serializers.CharField(required=False, default="runpod")
+    backend = serializers.CharField(required=False, allow_blank=True)
     duration = serializers.FloatField(required=False)
     fps = serializers.IntegerField(required=False)
     resolution = serializers.ChoiceField(required=False, choices=["480p", "720p"]) 

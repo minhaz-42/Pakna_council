@@ -6,6 +6,44 @@ import requests
 from django.utils import timezone
 from django.conf import settings
 
+
+def _clamp_int(value, lo: int, hi: int, default: int) -> int:
+    try:
+        return max(lo, min(hi, int(float(value))))
+    except Exception:
+        return default
+
+
+def _is_truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _call_a1111_txt2img(prompt: str, width: int, height: int, steps: int = 20, cfg_scale: float = 6.5, timeout: float = 90.0) -> bytes:
+    """Return PNG bytes from Automatic1111 txt2img API."""
+    import base64
+
+    base = os.environ.get("A1111_URL", "http://127.0.0.1:7860").rstrip("/")
+    url = f"{base}/sdapi/v1/txt2img"
+    payload = {
+        "prompt": prompt,
+        "negative_prompt": os.environ.get("A1111_NEGATIVE", ""),
+        "steps": int(steps),
+        "cfg_scale": float(cfg_scale),
+        "width": int(width),
+        "height": int(height),
+        "sampler_name": os.environ.get("A1111_SAMPLER", "DPM++ 2M Karras"),
+    }
+    resp = requests.post(url, json=payload, timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
+    images = data.get("images") or []
+    if not images:
+        raise RuntimeError("A1111 returned no images")
+    b64 = images[0]
+    if "," in b64:
+        b64 = b64.split(",", 1)[1]
+    return base64.b64decode(b64)
+
 try:
     from redis import Redis
     REDIS_AVAILABLE = True
@@ -133,11 +171,19 @@ def video_pipeline(self, job_id: str):
             }
 
         # enforce duration and fps/resolution rules
-        duration = plan.get("duration", 8)
-        duration = max(5, min(15, int(duration)))
-        fps = plan.get("fps", 16)
-        fps = max(12, min(24, int(fps)))
-        resolution = plan.get("resolution", "720p")
+        existing_params = job.params if isinstance(job.params, dict) else {}
+
+        requested_duration = existing_params.get("duration")
+        requested_fps = existing_params.get("fps")
+        requested_resolution = existing_params.get("resolution")
+
+        duration = requested_duration if requested_duration is not None else plan.get("duration", 8)
+        duration = max(5, min(15, int(float(duration))))
+
+        fps = requested_fps if requested_fps is not None else plan.get("fps", 16)
+        fps = max(12, min(24, int(float(fps))))
+
+        resolution = requested_resolution if requested_resolution is not None else plan.get("resolution", "720p")
         if resolution not in ("480p", "720p"):
             resolution = "720p"
 
@@ -146,7 +192,9 @@ def video_pipeline(self, job_id: str):
         plan["resolution"] = resolution
 
         job.plan = plan
-        job.params = {"fps": fps, "resolution": resolution, "duration": duration}
+        merged_params = dict(existing_params)
+        merged_params.update({"fps": fps, "resolution": resolution, "duration": duration})
+        job.params = merged_params
         job.status = "submitted"
         job.save()
         publish_event(job_id, "plan", {"plan": plan})
@@ -178,47 +226,135 @@ def video_pipeline(self, job_id: str):
             try:
                 from PIL import Image, ImageDraw, ImageFont
             except Exception:
-                publish_event(job_id, "error", {"message": "Pillow is not installed; falling back to simulator", "recoverable": False})
-                backend = "runpod"
+                raise RuntimeError("Pillow is not installed (required for backend='frames').")
 
         if backend == "frames":
             try:
                 import subprocess
                 from pathlib import Path
+                import random
 
                 media_root = Path(getattr(settings, "MEDIA_ROOT", "."))
                 out_dir = media_root / "videos" / str(job.id)
                 out_dir.mkdir(parents=True, exist_ok=True)
 
                 # resolution mapping
-                res = params.get("resolution", "720p")
+                res = (params.get("resolution") or "720p")
                 size = (1280, 720) if res == "720p" else (640, 480)
-                fps = int(params.get("fps", 16))
-                duration = int(params.get("duration", 8))
-                frames = max(1, min(300, fps * duration))
+                fps = _clamp_int(params.get("fps", 16), 12, 24, 16)
+                duration = _clamp_int(params.get("duration", 8), 5, 15, 8)
+                total_frames = max(1, min(600, fps * duration))
 
-                # simple font selection
-                try:
-                    font = ImageFont.load_default()
-                except Exception:
-                    font = None
+                require_a1111 = _is_truthy(os.environ.get("VIDEO_FRAMES_REQUIRE_A1111"))
+                enable_a1111 = not _is_truthy(os.environ.get("VIDEO_FRAMES_DISABLE_A1111"))
 
-                for i in range(frames):
-                    pct = int((i / max(1, frames - 1)) * 100)
-                    img = Image.new("RGB", size, color=(30, 30 + (i * 3) % 200, 60 + (i * 5) % 180))
-                    draw = ImageDraw.Draw(img)
-                    text = f"{final_prompt[:120]}\nFrame {i+1}/{frames} ({pct}%)"
-                    # Draw centered text
+                scenes = []
+                if isinstance(plan, dict):
+                    raw_scenes = plan.get("scenes")
+                    if isinstance(raw_scenes, list):
+                        scenes = [s for s in raw_scenes if isinstance(s, dict)]
+                if not scenes:
+                    scenes = [{"id": "s1", "start": 0, "end": duration, "description": job.prompt[:200]}]
+
+                # Compute per-scene frame budgets
+                # If plan scenes are in seconds, use them; else distribute evenly.
+                scene_frame_counts: list[int] = []
+                scene_seconds: list[float] = []
+                for s in scenes:
                     try:
-                        tw, th = draw.textsize(text, font=font)
-                        draw.multiline_text(((size[0]-tw)/2, (size[1]-th)/2), text, fill=(255,255,255), font=font, align="center")
+                        st = float(s.get("start", 0))
+                        en = float(s.get("end", 0))
+                        sec = max(0.1, en - st)
                     except Exception:
-                        draw.text((20, 20), text, fill=(255,255,255))
+                        sec = 0.0
+                    scene_seconds.append(sec)
+                total_scene_sec = sum(scene_seconds)
+                if total_scene_sec <= 0:
+                    scene_frame_counts = [max(1, total_frames // len(scenes)) for _ in scenes]
+                else:
+                    for sec in scene_seconds:
+                        scene_frame_counts.append(max(1, int(round((sec / total_scene_sec) * total_frames))))
+                # Fix rounding drift
+                drift = total_frames - sum(scene_frame_counts)
+                if drift != 0 and scene_frame_counts:
+                    scene_frame_counts[0] += drift
 
-                    frame_path = out_dir / f"frame_{i:04d}.png"
-                    img.save(frame_path)
+                publish_event(job_id, "progress", {"percent": 1, "message": "preparing scenes"})
 
-                    publish_event(job_id, "progress", {"percent": pct, "message": f"rendering frames ({i+1}/{frames})"})
+                # Try to generate one key image per scene via A1111
+                key_images = []
+                a1111_error = None
+                if enable_a1111:
+                    try:
+                        from io import BytesIO
+                        for idx, s in enumerate(scenes):
+                            desc = (s.get("description") or "").strip()
+                            mood = (plan.get("mood") if isinstance(plan, dict) else "") or ""
+                            scene_prompt = desc or final_prompt
+                            full_prompt = f"{final_prompt}. Scene: {scene_prompt}. Mood: {mood}. Cinematic, high quality.".strip()
+
+                            publish_event(job_id, "progress", {"percent": 2 + idx, "message": f"generating scene {idx+1}/{len(scenes)} image"})
+                            png_bytes = _call_a1111_txt2img(full_prompt, width=size[0], height=size[1], steps=_clamp_int(params.get("steps", 20), 10, 40, 20))
+                            key_images.append(Image.open(BytesIO(png_bytes)).convert("RGB"))
+                    except Exception as exc:
+                        a1111_error = str(exc)
+                        key_images = []
+
+                if not key_images:
+                    if require_a1111:
+                        raise RuntimeError(f"A1111 image generation failed: {a1111_error or 'unknown error'}")
+                    publish_event(job_id, "progress", {"percent": 2, "message": "A1111 unavailable; using placeholder animation"})
+
+                # Render frames
+                frame_index = 0
+                for s_idx, s in enumerate(scenes):
+                    scene_frames = scene_frame_counts[s_idx] if s_idx < len(scene_frame_counts) else max(1, total_frames // max(1, len(scenes)))
+
+                    # Choose base image
+                    base_img = None
+                    if key_images and s_idx < len(key_images):
+                        base_img = key_images[s_idx]
+
+                    # Randomize a gentle ken-burns motion
+                    zoom_start = 1.00
+                    zoom_end = random.choice([1.04, 1.06, 1.08])
+                    pan_x = random.choice([-0.06, -0.03, 0.03, 0.06])
+                    pan_y = random.choice([-0.04, -0.02, 0.02, 0.04])
+
+                    for i in range(scene_frames):
+                        t = 0.0 if scene_frames <= 1 else (i / (scene_frames - 1))
+                        pct = int((frame_index / max(1, total_frames - 1)) * 100)
+
+                        if base_img is None:
+                            # placeholder background, but still prompt-aware text
+                            img = Image.new("RGB", size, color=(30, 30 + (frame_index * 3) % 200, 60 + (frame_index * 5) % 180))
+                        else:
+                            # Ken Burns transform: resize then crop
+                            z = zoom_start + (zoom_end - zoom_start) * t
+                            target_w, target_h = size
+                            src_w = int(round(target_w * z))
+                            src_h = int(round(target_h * z))
+                            tmp = base_img.resize((src_w, src_h), resample=Image.BICUBIC)
+
+                            # pan center
+                            cx = src_w / 2 + (pan_x * target_w) * (t - 0.5)
+                            cy = src_h / 2 + (pan_y * target_h) * (t - 0.5)
+                            left = int(round(cx - target_w / 2))
+                            top = int(round(cy - target_h / 2))
+                            left = max(0, min(left, src_w - target_w))
+                            top = max(0, min(top, src_h - target_h))
+                            img = tmp.crop((left, top, left + target_w, top + target_h))
+
+                        frame_path = out_dir / f"frame_{frame_index:04d}.png"
+                        img.save(frame_path)
+                        frame_index += 1
+
+                        if frame_index % max(1, fps // 2) == 0:
+                            publish_event(job_id, "progress", {"percent": pct, "message": f"rendering ({pct}%)"})
+
+                # Ensure we generated exactly total_frames
+                if frame_index <= 0:
+                    raise RuntimeError("No frames rendered")
 
                 # stitch with ffmpeg
                 out_mp4 = out_dir / "output.mp4"
@@ -238,32 +374,39 @@ def video_pipeline(self, job_id: str):
                 try:
                     subprocess.run(ff_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 except Exception as exc:
-                    publish_event(job_id, "error", {"message": f"ffmpeg failed: {exc}", "recoverable": False})
-                    # fallback to simulator result
-                    backend = "runpod"
+                    if isinstance(exc, FileNotFoundError):
+                        raise RuntimeError("ffmpeg not found. Install it (macOS: brew install ffmpeg) and retry.")
+                    else:
+                        raise RuntimeError(f"ffmpeg failed: {exc}")
 
-                if backend == "frames":
-                    # publish complete with a media URL path
-                    media_url = getattr(settings, "MEDIA_URL", "/media/")
-                    media_url = media_url if media_url.endswith("/") else (media_url + "/")
-                    result_url = f"{media_url}videos/{job.id}/output.mp4"
-                    job.result_url = result_url
-                    job.status = "complete"
-                    job.save(update_fields=["result_url", "status"])
-                    publish_event(job_id, "complete", {"result_url": result_url})
-                    return
+                # publish complete with a media URL path
+                media_url = getattr(settings, "MEDIA_URL", "/media/")
+                media_url = media_url if media_url.endswith("/") else (media_url + "/")
+                result_url = f"{media_url}videos/{job.id}/output.mp4"
+                job.result_url = result_url
+                job.status = "complete"
+                job.save(update_fields=["result_url", "status"])
+                publish_event(job_id, "complete", {"result_url": result_url})
+                return
             except Exception as exc:
                 publish_event(job_id, "error", {"message": str(exc), "recoverable": False})
-                # fall through to other backends
+                raise
 
         # default: RunPod adapter / simulator
         if RunPodAdapter is None:
             raise RuntimeError(
-                "VIDEO_BACKEND is set to 'runpod' but RunPod adapter is unavailable. "
-                "Either set backend='frames' (local), or configure RUNPOD_API_URL, or install missing dependencies."
+                "backend='runpod' selected but RunPod adapter is unavailable. "
+                "Use backend='frames' for local dev, or install/configure the RunPod adapter."
             )
 
-        adapter = RunPodAdapter(api_key=os.environ.get("RUNPOD_API_KEY"))
+        api_key = os.environ.get("RUNPOD_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "backend='runpod' selected but RUNPOD_API_KEY is not set. "
+                "Use backend='frames' for local dev or set RUNPOD_API_KEY."
+            )
+
+        adapter = RunPodAdapter(api_key=api_key)
         handle = adapter.start_generation(str(job.id), final_prompt, params)
 
         # stream adapter events and forward to pubsub
