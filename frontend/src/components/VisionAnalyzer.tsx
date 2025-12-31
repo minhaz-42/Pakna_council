@@ -1,4 +1,5 @@
 import React, { useState, useRef } from "react";
+import { useCouncilStore } from "../store/councilStore";
 
 interface VisionAnalysisState {
   jobId: string | null;
@@ -15,6 +16,8 @@ interface VisionAnalysisState {
 }
 
 export function VisionAnalyzer() {
+  const createStarredVisionSession = useCouncilStore((s) => s.createStarredVisionSession);
+
   const [state, setState] = useState<VisionAnalysisState>({
     jobId: null,
     status: "idle",
@@ -25,12 +28,15 @@ export function VisionAnalyzer() {
     error: null,
   });
 
-  const [videoSource, setVideoSource] = useState<"upload" | "webcam">("upload");
+  const [videoSource, setVideoSource] = useState<"upload" | "webcam" | "multicam">("upload");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [cameraIndices, setCameraIndices] = useState<string>("0");
   const [settings, setSettings] = useState({
     targetFps: 15,
     maxDuration: 10,
     enableYolo: true,
+    enableCouncil: false,
+    enableEmotion: false,
     annotateOutput: true,
     interpolateFrames: false,
   });
@@ -106,9 +112,14 @@ export function VisionAnalyzer() {
         formData.append("video_file", selectedFile);
       }
       formData.append("video_source", videoSource);
+      if (videoSource === "multicam") {
+        formData.append("camera_indices", cameraIndices);
+      }
       formData.append("target_fps", String(settings.targetFps));
       formData.append("max_duration", String(settings.maxDuration));
       formData.append("enable_yolo", String(settings.enableYolo));
+      formData.append("enable_council", String(settings.enableCouncil));
+      formData.append("enable_emotion", String(settings.enableEmotion));
       formData.append("annotate_output", String(settings.annotateOutput));
       formData.append("interpolate_frames", String(settings.interpolateFrames));
 
@@ -229,44 +240,91 @@ export function VisionAnalyzer() {
       ? Math.round((state.progress.current / state.progress.total) * 100)
       : 0;
 
+  const statusLabel: Record<VisionAnalysisState["status"], string> = {
+    idle: "Idle",
+    extracting: "Extracting",
+    analyzing: "Analyzing",
+    generating: "Generating",
+    complete: "Complete",
+    failed: "Failed",
+  };
+
+  const StatusBadge = ({ status }: { status: VisionAnalysisState["status"] }) => {
+    const cls =
+      status === "complete"
+        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+        : status === "failed"
+          ? "border-red-500/30 bg-red-500/10 text-red-300"
+          : status === "idle"
+            ? "border-council-border bg-council-panel/30 text-council-muted"
+            : "border-council-blue/30 bg-council-blue/10 text-council-blue";
+    return (
+      <span className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-semibold ${cls}`}>
+        {statusLabel[status].toUpperCase()}
+      </span>
+    );
+  };
+
   return (
     <div className="flex flex-col gap-6 p-6 max-w-4xl mx-auto">
       <div className="rounded-lg border border-council-border bg-council-panel/50 p-6">
-        <h2 className="text-lg font-semibold mb-4">Vision Analysis Pipeline</h2>
+        <div className="flex items-start justify-between gap-3 mb-6">
+          <div>
+            <h2 className="text-lg font-semibold">Vision Analysis Pipeline</h2>
+            <p className="text-sm text-council-muted mt-1">
+              Analyze videos with object detection, motion detection, and enhanced output video.
+            </p>
+          </div>
+          <StatusBadge status={state.status} />
+        </div>
 
         {/* Source Selection */}
-        <div className="mb-6">
-          <label className="block text-sm font-medium mb-2">Video Source</label>
-          <div className="flex gap-4">
-            <label className="flex items-center gap-2 cursor-pointer">
+        <fieldset className="mb-6">
+          <legend className="block text-sm font-semibold mb-2">Video Source</legend>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label className={`flex items-center gap-3 rounded-lg border px-3 py-2 cursor-pointer transition-colors ${videoSource === "upload" ? "border-council-blue bg-council-blue/10" : "border-council-border bg-council-panel/30 hover:border-council-blue/60"}`}>
               <input
                 type="radio"
                 checked={videoSource === "upload"}
                 onChange={() => setVideoSource("upload")}
                 className="w-4 h-4"
               />
-              <span>Upload Video</span>
+              <div className="min-w-0">
+                <div className="text-sm font-medium">Upload Video</div>
+                <div className="text-xs text-council-muted">Analyze a local file</div>
+              </div>
             </label>
-            <label className="flex items-center gap-2 cursor-pointer">
+            <label className={`flex items-center gap-3 rounded-lg border px-3 py-2 cursor-pointer transition-colors ${videoSource === "webcam" ? "border-council-blue bg-council-blue/10" : "border-council-border bg-council-panel/30 hover:border-council-blue/60"}`}>
               <input
                 type="radio"
                 checked={videoSource === "webcam"}
                 onChange={() => setVideoSource("webcam")}
                 className="w-4 h-4"
               />
-              <span>Webcam Capture</span>
+              <div className="min-w-0">
+                <div className="text-sm font-medium">Webcam Capture</div>
+                <div className="text-xs text-council-muted">Server-side capture</div>
+              </div>
+            </label>
+            <label className={`flex items-center gap-3 rounded-lg border px-3 py-2 cursor-pointer transition-colors ${videoSource === "multicam" ? "border-council-blue bg-council-blue/10" : "border-council-border bg-council-panel/30 hover:border-council-blue/60"}`}>
+              <input
+                type="radio"
+                checked={videoSource === "multicam"}
+                onChange={() => setVideoSource("multicam")}
+                className="w-4 h-4"
+              />
+              <div className="min-w-0">
+                <div className="text-sm font-medium">Multi-camera (laptop)</div>
+                <div className="text-xs text-council-muted">Tile multiple streams</div>
+              </div>
             </label>
           </div>
-        </div>
-            {state.analysis?.activity_summary ? (
-              <p className="text-lg font-medium leading-relaxed">
-                {state.analysis.activity_summary}
-              </p>
-            ) : null}
+        </fieldset>
         {/* Upload Section */}
         {videoSource === "upload" && (
           <div className="mb-6">
-            <div className="border-2 border-dashed border-council-border rounded-lg p-8 text-center cursor-pointer hover:border-council-blue"
+            <div
+              className="border-2 border-dashed border-council-border rounded-lg p-8 text-center cursor-pointer hover:border-council-blue transition-colors"
               onClick={() => fileInputRef.current?.click()}>
               <input
                 ref={fileInputRef}
@@ -283,7 +341,7 @@ export function VisionAnalyzer() {
                   {selectedFile ? selectedFile.name : "Click to select video file"}
                 </p>
                 <p className="text-xs text-council-muted mt-1">
-                  Supports 5-10 second videos
+                  Tip: keep it short (5–10s) for faster runs
                 </p>
               </div>
             </div>
@@ -318,86 +376,167 @@ export function VisionAnalyzer() {
           </div>
         )}
 
+        {videoSource === "multicam" && (
+          <div className="mb-6">
+            <label className="flex flex-col gap-2">
+              <span className="text-sm font-medium">Camera Indices</span>
+              <input
+                type="text"
+                value={cameraIndices}
+                onChange={(e) => setCameraIndices(e.target.value)}
+                placeholder="0,1"
+                className="px-3 py-2 border border-council-border rounded-lg bg-council-panel text-council-text focus:outline-none focus:ring-2 focus:ring-council-blue/30"
+              />
+              <span className="text-xs text-council-muted">
+                Comma-separated (example: 0,1). Your laptop likely only has 0.
+              </span>
+            </label>
+          </div>
+        )}
+
         {/* Settings */}
-        <div className="grid grid-cols-2 gap-4 mb-6">
-          <label className="flex flex-col gap-2">
-            <span className="text-sm font-medium">Target FPS</span>
-            <input
-              type="number"
-              value={settings.targetFps}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  targetFps: parseInt(e.target.value) || 15,
-                }))
-              }
-              min="5"
-              max="30"
-              className="px-3 py-2 border border-council-border rounded-lg bg-council-panel text-council-text"
-            />
-          </label>
+        <div className="mb-6 grid grid-cols-1 gap-4">
+          <div className="rounded-lg border border-council-border bg-council-panel/30 p-4">
+            <div className="flex items-baseline justify-between gap-3 mb-3">
+              <h3 className="text-sm font-semibold">Capture Settings</h3>
+              <span className="text-xs text-council-muted">Applies to upload/webcam/multicam</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="flex flex-col gap-2">
+                <span className="text-sm font-medium">Target FPS</span>
+                <input
+                  type="number"
+                  value={settings.targetFps}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      targetFps: parseInt(e.target.value) || 15,
+                    }))
+                  }
+                  min="5"
+                  max="30"
+                  className="px-3 py-2 border border-council-border rounded-lg bg-council-panel text-council-text focus:outline-none focus:ring-2 focus:ring-council-blue/30"
+                />
+              </label>
 
-          <label className="flex flex-col gap-2">
-            <span className="text-sm font-medium">Max Duration (s)</span>
-            <input
-              type="number"
-              value={settings.maxDuration}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  maxDuration: parseInt(e.target.value) || 10,
-                }))
-              }
-              min="1"
-              max="30"
-              className="px-3 py-2 border border-council-border rounded-lg bg-council-panel text-council-text"
-            />
-          </label>
+              <label className="flex flex-col gap-2">
+                <span className="text-sm font-medium">Max Duration (s)</span>
+                <input
+                  type="number"
+                  value={settings.maxDuration}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      maxDuration: parseInt(e.target.value) || 10,
+                    }))
+                  }
+                  min="1"
+                  max="30"
+                  className="px-3 py-2 border border-council-border rounded-lg bg-council-panel text-council-text focus:outline-none focus:ring-2 focus:ring-council-blue/30"
+                />
+              </label>
+            </div>
+          </div>
 
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.enableYolo}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  enableYolo: e.target.checked,
-                }))
-              }
-              className="w-4 h-4"
-            />
-            <span className="text-sm font-medium">Enable YOLO Detection</span>
-          </label>
+          <div className="rounded-lg border border-council-border bg-council-panel/30 p-4">
+            <h3 className="text-sm font-semibold mb-3">Processing</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="flex items-start gap-3 rounded-lg border border-council-border bg-council-panel/30 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.enableYolo}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      enableYolo: e.target.checked,
+                      enableCouncil: e.target.checked ? s.enableCouncil : false,
+                    }))
+                  }
+                  className="w-4 h-4 mt-0.5"
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-medium">Enable YOLO Detection</div>
+                  <div className="text-xs text-council-muted">Detect objects per frame</div>
+                </div>
+              </label>
 
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.annotateOutput}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  annotateOutput: e.target.checked,
-                }))
-              }
-              className="w-4 h-4"
-            />
-            <span className="text-sm font-medium">Annotate Output</span>
-          </label>
+              <label
+                className={`flex items-start gap-3 rounded-lg border border-council-border bg-council-panel/30 p-3 cursor-pointer ${!settings.enableYolo ? "opacity-60 cursor-not-allowed" : ""}`}
+                title={!settings.enableYolo ? "Enable YOLO first" : ""}
+              >
+                <input
+                  type="checkbox"
+                  checked={settings.enableCouncil}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      enableCouncil: e.target.checked,
+                    }))
+                  }
+                  className="w-4 h-4 mt-0.5"
+                  disabled={!settings.enableYolo}
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-medium">Enable Council Mode</div>
+                  <div className="text-xs text-council-muted">Multi-model fusion (slower)</div>
+                </div>
+              </label>
 
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.interpolateFrames}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  interpolateFrames: e.target.checked,
-                }))
-              }
-              className="w-4 h-4"
-            />
-            <span className="text-sm font-medium">Interpolate Frames</span>
-          </label>
+              <label className="flex items-start gap-3 rounded-lg border border-council-border bg-council-panel/30 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.enableEmotion}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      enableEmotion: e.target.checked,
+                    }))
+                  }
+                  className="w-4 h-4 mt-0.5"
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-medium">Enable Face Emotion Detection</div>
+                  <div className="text-xs text-council-muted">DeepFace (slower, downloads weights)</div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-3 rounded-lg border border-council-border bg-council-panel/30 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.annotateOutput}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      annotateOutput: e.target.checked,
+                    }))
+                  }
+                  className="w-4 h-4 mt-0.5"
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-medium">Annotate Output</div>
+                  <div className="text-xs text-council-muted">Draw boxes and labels</div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-3 rounded-lg border border-council-border bg-council-panel/30 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.interpolateFrames}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      interpolateFrames: e.target.checked,
+                    }))
+                  }
+                  className="w-4 h-4 mt-0.5"
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-medium">Interpolate Frames</div>
+                  <div className="text-xs text-council-muted">Smoother output (slower)</div>
+                </div>
+              </label>
+            </div>
+          </div>
         </div>
 
         {/* Start Button */}
@@ -406,18 +545,21 @@ export function VisionAnalyzer() {
           disabled={state.status !== "idle"}
           className="w-full px-4 py-3 bg-council-blue text-white rounded-lg font-semibold hover:bg-council-blue/90 disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          {state.status === "idle" ? "Start Analysis" : state.status.toUpperCase()}
+          {state.status === "idle" ? "Start Analysis" : `Running (${statusLabel[state.status]})`}
         </button>
       </div>
 
       {/* Progress */}
       {state.status !== "idle" && state.status !== "complete" && state.status !== "failed" && (
         <div className="rounded-lg border border-council-border bg-council-panel/50 p-6">
-          <div className="mb-2 flex justify-between">
-            <span className="text-sm font-medium">
-              {state.progress?.stage || state.status}
-            </span>
-            <span className="text-sm font-medium">{progressPercent}%</span>
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <StatusBadge status={state.status} />
+              <span className="text-sm font-medium truncate">
+                {state.progress?.stage || statusLabel[state.status]}
+              </span>
+            </div>
+            <span className="text-sm font-semibold tabular-nums">{progressPercent}%</span>
           </div>
           {state.processingMode && (
             <p className="text-xs text-council-muted mb-2">
@@ -442,32 +584,58 @@ export function VisionAnalyzer() {
       {state.status === "complete" && state.analysis && (
         <div className="rounded-lg border border-council-border bg-council-panel/50 p-6 space-y-4">
           <div className="flex items-baseline justify-between gap-4">
-            <h3 className="text-lg font-semibold">Analysis Results</h3>
-            {state.processingMode && (
-              <span className="text-xs text-council-muted">
-                Backend: {state.processingMode === "celery" ? "Celery worker" : "In-process"}
-              </span>
-            )}
+            <div className="flex items-center gap-3">
+              <h3 className="text-lg font-semibold">Analysis Results</h3>
+              <StatusBadge status={state.status} />
+            </div>
+            <div className="flex items-center gap-3">
+              {state.processingMode ? (
+                <span className="text-xs text-council-muted">
+                  Backend: {state.processingMode === "celery" ? "Celery worker" : "In-process"}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                className="rounded-md border border-council-border bg-black/10 px-3 py-2 text-xs font-semibold text-council-text hover:bg-white/5"
+                onClick={() => {
+                  const objects = Array.isArray(state.analysis?.objects) ? state.analysis.objects : [];
+                  const objectsLine = objects.length ? `Detected objects: ${objects.join(", ")}` : "Detected objects: none";
+                  const msg =
+                    `Vision Pipeline result\n` +
+                    `- Duration: ${state.analysis?.duration}\n` +
+                    `- Scene: ${state.analysis?.dominant_scene}\n` +
+                    `- Motion: ${state.analysis?.motion ? "Yes" : "No"}\n` +
+                    `- Frames: ${state.analysis?.frame_count}\n` +
+                    `- ${objectsLine}\n\n` +
+                    `${state.analysis?.activity_summary ? `Summary: ${state.analysis.activity_summary}\n\n` : ""}` +
+                    `${state.outputVideoUrl ? `Output video: ${state.outputVideoUrl}\n\n` : ""}` +
+                    `Please summarize what happened and list any notable events.`;
+
+                  const title = `Vision Pipeline — ${new Date().toLocaleString([], { year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" })}`;
+                  createStarredVisionSession({ title, initialMessage: msg });
+                }}
+              >
+                Star as new Vision chat
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <p className="text-sm text-council-muted">Duration</p>
-              <p className="text-lg font-semibold">{state.analysis.duration}</p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="rounded-lg border border-council-border bg-council-panel/30 p-4">
+              <p className="text-xs text-council-muted">Duration</p>
+              <p className="text-lg font-semibold tabular-nums">{state.analysis.duration}</p>
             </div>
-            <div>
-              <p className="text-sm text-council-muted">Scene</p>
+            <div className="rounded-lg border border-council-border bg-council-panel/30 p-4">
+              <p className="text-xs text-council-muted">Scene</p>
               <p className="text-lg font-semibold">{state.analysis.dominant_scene}</p>
             </div>
-            <div>
-              <p className="text-sm text-council-muted">Motion</p>
-              <p className="text-lg font-semibold">
-                {state.analysis.motion ? "Yes" : "No"}
-              </p>
+            <div className="rounded-lg border border-council-border bg-council-panel/30 p-4">
+              <p className="text-xs text-council-muted">Motion</p>
+              <p className="text-lg font-semibold">{state.analysis.motion ? "Yes" : "No"}</p>
             </div>
-            <div>
-              <p className="text-sm text-council-muted">Frames</p>
-              <p className="text-lg font-semibold">{state.analysis.frame_count}</p>
+            <div className="rounded-lg border border-council-border bg-council-panel/30 p-4">
+              <p className="text-xs text-council-muted">Frames</p>
+              <p className="text-lg font-semibold tabular-nums">{state.analysis.frame_count}</p>
             </div>
           </div>
 
@@ -492,12 +660,48 @@ export function VisionAnalyzer() {
             <p className="text-lg font-medium">{state.analysis.activity_summary}</p>
           </div>
 
+          {state.analysis?.meta?.emotion ? (
+            <div>
+              <p className="text-sm text-council-muted mb-2">Face Emotions</p>
+              <div className="rounded-lg border border-council-border bg-council-panel/30 p-4">
+                <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                  <div>
+                    <span className="text-council-muted">Dominant:</span>{" "}
+                    <span className="font-semibold">
+                      {state.analysis.meta.emotion.dominant || "—"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-council-muted">Faces total:</span>{" "}
+                    <span className="font-semibold">{state.analysis.meta.emotion.faces_total ?? 0}</span>
+                  </div>
+                </div>
+
+                {state.analysis.meta.emotion.distribution ? (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {Object.entries(state.analysis.meta.emotion.distribution)
+                      .sort((a: any, b: any) => (Number(b[1]) || 0) - (Number(a[1]) || 0))
+                      .slice(0, 6)
+                      .map(([k, v]: any) => (
+                        <span
+                          key={String(k)}
+                          className="px-3 py-1 bg-council-blue/10 text-council-text text-xs rounded-full border border-council-border"
+                        >
+                          {String(k)}: {String(v)}
+                        </span>
+                      ))}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
           {state.outputVideoUrl && (
             <div>
               <p className="text-sm text-council-muted mb-2">Generated Video</p>
               <video
                 controls
-                className="w-full rounded-lg bg-black max-h-96"
+                className="w-full rounded-lg bg-black max-h-96 border border-council-border"
               >
                 <source src={state.outputVideoUrl} type="video/mp4" />
                 Your browser does not support video playback

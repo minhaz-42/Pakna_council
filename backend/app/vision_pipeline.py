@@ -9,10 +9,12 @@ Local computer vision pipeline for video analysis.
 import cv2
 import numpy as np
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional
-from dataclasses import dataclass, asdict
+from typing import Dict, List, Tuple, Optional, Iterable, Any
+from dataclasses import dataclass
 import tempfile
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,13 @@ except ImportError:
     YOLO_AVAILABLE = False
     logger.warning("YOLOv8 not installed. Install with: pip install ultralytics")
 
+try:
+    from deepface import DeepFace
+    DEEPFACE_AVAILABLE = True
+except ImportError:
+    DEEPFACE_AVAILABLE = False
+    logger.warning("DeepFace not installed. Install with: pip install deepface")
+
 
 @dataclass
 class FrameAnalysis:
@@ -30,9 +39,85 @@ class FrameAnalysis:
     frame_number: int
     timestamp: float
     objects: List[Dict]  # [{"class": "person", "confidence": 0.95, "box": [x1,y1,x2,y2]}]
+    faces: List[Dict]  # [{"emotion": "happy", "confidence": 0.82, "box": [x1,y1,x2,y2]}]
     motion_detected: bool
     motion_magnitude: float  # 0-1 normalized
     scene_features: Dict  # HSV histogram, color info, etc.
+
+
+class EmotionDetector:
+    """Face + emotion detection via DeepFace (optional dependency)."""
+
+    def __init__(self, detector_backend: str = "opencv"):
+        if not DEEPFACE_AVAILABLE:
+            raise ImportError("DeepFace is not installed")
+        self.detector_backend = detector_backend
+
+    def detect(self, frame_bgr: np.ndarray) -> List[Dict]:
+        if frame_bgr is None or frame_bgr.size == 0:
+            return []
+
+        h, w = frame_bgr.shape[:2]
+        try:
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        except Exception:
+            frame_rgb = frame_bgr
+
+        # DeepFace returns a dict for single-face, list[dict] for multi-face.
+        try:
+            res = DeepFace.analyze(
+                img_path=frame_rgb,
+                actions=["emotion"],
+                enforce_detection=False,
+                detector_backend=self.detector_backend,
+            )
+        except Exception as e:
+            logger.debug(f"DeepFace analyze failed: {e}")
+            return []
+
+        items = res if isinstance(res, list) else [res]
+        out: List[Dict] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            region = it.get("region") or {}
+            try:
+                x = int(region.get("x", 0) or 0)
+                y = int(region.get("y", 0) or 0)
+                rw = int(region.get("w", 0) or 0)
+                rh = int(region.get("h", 0) or 0)
+            except Exception:
+                x, y, rw, rh = 0, 0, 0, 0
+
+            if rw <= 0 or rh <= 0:
+                continue
+
+            x1 = max(0, min(w - 1, x))
+            y1 = max(0, min(h - 1, y))
+            x2 = max(0, min(w - 1, x + rw))
+            y2 = max(0, min(h - 1, y + rh))
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            dominant = (it.get("dominant_emotion") or "").strip().lower()
+            scores = it.get("emotion") or {}
+
+            conf = 0.0
+            try:
+                if dominant and isinstance(scores, dict):
+                    raw = float(scores.get(dominant, 0.0) or 0.0)
+                    # DeepFace often returns 0..100 scores
+                    conf = raw / 100.0 if raw > 1.0 else raw
+            except Exception:
+                conf = 0.0
+
+            out.append({
+                "emotion": dominant or "unknown",
+                "confidence": float(conf),
+                "box": [int(x1), int(y1), int(x2), int(y2)],
+            })
+
+        return out
 
 
 @dataclass
@@ -48,6 +133,76 @@ class VideoAnalysisResult:
     activity_summary: str
     frames: List[FrameAnalysis]
     confidence_scores: Dict[str, float]
+    meta: Dict[str, Any]
+
+
+def _chunked(items: List[np.ndarray], chunk_size: int) -> Iterable[Tuple[int, List[np.ndarray]]]:
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be > 0")
+    for start in range(0, len(items), chunk_size):
+        yield start, items[start : start + chunk_size]
+
+
+def _box_iou(a: List[int], b: List[int]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+
+    inter_x1 = max(ax1, bx1)
+    inter_y1 = max(ay1, by1)
+    inter_x2 = min(ax2, bx2)
+    inter_y2 = min(ay2, by2)
+
+    inter_w = max(0, inter_x2 - inter_x1)
+    inter_h = max(0, inter_y2 - inter_y1)
+    inter_area = inter_w * inter_h
+    if inter_area == 0:
+        return 0.0
+
+    a_area = max(0, (ax2 - ax1)) * max(0, (ay2 - ay1))
+    b_area = max(0, (bx2 - bx1)) * max(0, (by2 - by1))
+    denom = float(a_area + b_area - inter_area)
+    return float(inter_area / denom) if denom > 0 else 0.0
+
+
+def _nms_fuse_detections(
+    detections: List[Dict],
+    iou_threshold: float = 0.55,
+) -> List[Dict]:
+    """Fuse detections from multiple models via class-wise NMS.
+
+    Keeps the highest-confidence box when IoU exceeds threshold.
+    """
+    if not detections:
+        return []
+
+    by_class: Dict[str, List[Dict]] = {}
+    for det in detections:
+        cls = det.get("class")
+        if not cls:
+            continue
+        by_class.setdefault(cls, []).append(det)
+
+    fused: List[Dict] = []
+    for cls, items in by_class.items():
+        # Sort by confidence (desc)
+        items_sorted = sorted(items, key=lambda d: float(d.get("confidence", 0.0)), reverse=True)
+        kept: List[Dict] = []
+        for det in items_sorted:
+            box = det.get("box")
+            if not box or len(box) != 4:
+                continue
+            should_keep = True
+            for prev in kept:
+                prev_box = prev.get("box")
+                if prev_box and _box_iou(box, prev_box) >= iou_threshold:
+                    should_keep = False
+                    break
+            if should_keep:
+                kept.append(det)
+        fused.extend(kept)
+
+    # Return in a stable order (confidence desc, then class)
+    return sorted(fused, key=lambda d: (float(d.get("confidence", 0.0)), str(d.get("class", ""))), reverse=True)
 
 
 class FrameExtractor:
@@ -377,11 +532,154 @@ class YOLOObjectDetector:
 
         return detections
 
+    def detect_batch(
+        self,
+        frames: List[np.ndarray],
+        conf: float = 0.5,
+        batch_size: int = 16,
+    ) -> List[List[Dict]]:
+        """Run detection over many frames efficiently.
+
+        Returns a list with one detection-list per input frame.
+        """
+        if not frames:
+            return []
+        if batch_size <= 0:
+            batch_size = 16
+
+        output: List[List[Dict]] = [[] for _ in range(len(frames))]
+        for start, chunk in _chunked(frames, batch_size):
+            # Ultralytics supports list/np input; results length == len(chunk)
+            results = self.model(chunk, conf=conf, verbose=False)
+            for offset, result in enumerate(results):
+                detections: List[Dict] = []
+                if result.boxes is not None:
+                    for box in result.boxes:
+                        class_id = int(box.cls)
+                        class_name = self.model.names[class_id]
+                        confidence = float(box.conf)
+                        coords = box.xyxy[0].cpu().numpy().astype(int)
+                        detections.append({
+                            "class": class_name,
+                            "confidence": float(confidence),
+                            "box": coords.tolist(),
+                        })
+                output[start + offset] = detections
+        return output
+
+
+class YOLOCouncilDetector:
+    """Run multiple YOLO models in parallel and fuse results."""
+
+    def __init__(
+        self,
+        model_names: List[str],
+        max_workers: Optional[int] = None,
+    ):
+        if not YOLO_AVAILABLE:
+            raise ImportError("YOLOv8 not installed")
+
+        # Attempt to load all models; keep only those that successfully load.
+        # Important: if a model name looks like a remote/registry alias and isn't
+        # present on disk, Ultralytics may try to download it. On locked-down or
+        # offline machines this can appear to “hang”.
+        loaded: List[YOLOObjectDetector] = []
+        for name in model_names:
+            try:
+                p = Path(str(name))
+                if ("/" in str(name) or str(name).endswith(".pt")) and not p.exists():
+                    logger.warning(f"Council: skipping missing local model file: {name}")
+                    continue
+                loaded.append(YOLOObjectDetector(name))
+            except Exception as e:
+                logger.warning(f"Council: failed to load YOLO model {name}: {e}")
+
+        if not loaded:
+            raise RuntimeError("Council: no YOLO models could be loaded")
+
+        self.detectors = loaded
+        self.model_names = [d.model_name for d in loaded]
+        self.max_workers = max_workers
+
+    def detect_batch(
+        self,
+        frames: List[np.ndarray],
+        conf: float = 0.5,
+        batch_size: int = 16,
+        iou_threshold: float = 0.55,
+    ) -> Tuple[List[List[Dict]], Dict[str, Any]]:
+        if not frames:
+            return [], {"models": self.model_names, "fusion": "nms"}
+
+        workers = self.max_workers
+        if workers is None:
+            # Be conservative: multiple PyTorch models + OpenCV can saturate CPU.
+            workers = min(len(self.detectors), max(1, (os.cpu_count() or 2) // 2))
+
+        per_model: Dict[str, List[List[Dict]]] = {}
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {
+                ex.submit(det.detect_batch, frames, conf, batch_size): det.model_name
+                for det in self.detectors
+            }
+            for fut in as_completed(futures):
+                name = futures[fut]
+                per_model[name] = fut.result()
+
+        fused: List[List[Dict]] = []
+        for idx in range(len(frames)):
+            all_dets: List[Dict] = []
+            for model_name in self.model_names:
+                all_dets.extend(per_model.get(model_name, [[]] * len(frames))[idx])
+            fused.append(_nms_fuse_detections(all_dets, iou_threshold=iou_threshold))
+
+        meta = {
+            "models": self.model_names,
+            "fusion": "nms",
+            "iou_threshold": float(iou_threshold),
+        }
+        return fused, meta
+
+    def detect(
+        self,
+        frame: np.ndarray,
+        conf: float = 0.5,
+        iou_threshold: float = 0.55,
+    ) -> List[Dict]:
+        """Single-frame detect for compatibility with VideoAnalyzer fallback paths."""
+        workers = self.max_workers
+        if workers is None:
+            workers = min(len(self.detectors), max(1, (os.cpu_count() or 2) // 2))
+
+        per_model: Dict[str, List[Dict]] = {}
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {
+                ex.submit(det.detect, frame, conf): det.model_name
+                for det in self.detectors
+            }
+            for fut in as_completed(futures):
+                name = futures[fut]
+                per_model[name] = fut.result()
+
+        all_dets: List[Dict] = []
+        for model_name in self.model_names:
+            all_dets.extend(per_model.get(model_name, []))
+        return _nms_fuse_detections(all_dets, iou_threshold=float(iou_threshold))
+
 
 class VideoAnalyzer:
     """Main video analysis pipeline."""
 
-    def __init__(self, use_yolo: bool = True, yolo_model: str = "yolov8n.pt"):
+    def __init__(
+        self,
+        use_yolo: bool = True,
+        yolo_model: str = "yolov8n.pt",
+        enable_council: bool = False,
+        council_models: Optional[List[str]] = None,
+        council_iou_threshold: float = 0.55,
+        yolo_batch_size: int = 16,
+        enable_emotion: bool = False,
+    ):
         """
         Initialize analyzer.
         
@@ -391,15 +689,63 @@ class VideoAnalyzer:
         """
         self.use_yolo = use_yolo and YOLO_AVAILABLE
         self.detector = None
+        self.enable_council = bool(enable_council)
+        self.council_models = council_models or []
+        self.council_iou_threshold = float(council_iou_threshold)
+        self.yolo_batch_size = int(yolo_batch_size) if yolo_batch_size else 16
         self.motion_detector = MotionDetector()
         self.scene_classifier = SceneClassifier()
 
+        self.enable_emotion = bool(enable_emotion)
+        self.emotion_detector: Optional[EmotionDetector] = None
+        self._emotion_meta: Dict[str, Any] = {
+            "enabled": bool(enable_emotion),
+            "available": bool(DEEPFACE_AVAILABLE),
+        }
+
+        if self.enable_emotion:
+            try:
+                self.emotion_detector = EmotionDetector(detector_backend="opencv")
+            except Exception as e:
+                # Keep the pipeline running if dependency is missing; surface error in meta.
+                self.emotion_detector = None
+                self.enable_emotion = False
+                self._emotion_meta = {
+                    "enabled": False,
+                    "available": bool(DEEPFACE_AVAILABLE),
+                    "error": str(e),
+                }
+
+        self._detector_meta: Dict[str, Any] = {"mode": "none"}
+
         if self.use_yolo:
             try:
-                self.detector = YOLOObjectDetector(yolo_model)
+                if self.enable_council:
+                    models = list(self.council_models)
+                    if not models:
+                        # Default: use only locally available weights to avoid auto-download.
+                        backend_dir = Path(__file__).resolve().parents[1]
+                        candidates = [
+                            backend_dir / "yolov8n.pt",
+                            backend_dir / "yolov8s.pt",
+                            backend_dir / "yolov8m.pt",
+                            backend_dir / "yolov8l.pt",
+                            backend_dir / "yolov8x.pt",
+                        ]
+                        models = [str(p) for p in candidates if p.exists()]
+                        if not models:
+                            # Fallback: single-model nano weight name (may download; keep as last resort).
+                            models = ["yolov8n.pt"]
+                    self.detector = YOLOCouncilDetector(models)
+                    self._detector_meta = {"mode": "council"}
+                else:
+                    self.detector = YOLOObjectDetector(yolo_model)
+                    self._detector_meta = {"mode": "single", "model": yolo_model}
             except Exception as e:
                 logger.warning(f"Failed to load YOLO: {e}")
                 self.use_yolo = False
+                self.detector = None
+                self._detector_meta = {"mode": "none", "error": str(e)}
 
     def analyze(
         self,
@@ -421,10 +767,43 @@ class VideoAnalyzer:
         if not frames:
             raise ValueError("No frames provided")
 
-        frame_analyses = []
+        frame_analyses: List[FrameAnalysis] = []
         all_objects = {}
         motion_count = 0
         scene_types = {}
+
+        emotion_counts: Dict[str, int] = {}
+        emotion_conf_sum: Dict[str, float] = {}
+        faces_total = 0
+
+        # Emotion detection can be expensive; sample a few times per second.
+        # No new UI knob: stride is derived from FPS.
+        emotion_stride = max(1, int(round(float(fps) / 3.0)))
+
+        # Precompute object detections for all frames (much faster than per-frame calls).
+        batch_detections: Optional[List[List[Dict]]] = None
+        detector_meta: Dict[str, Any] = dict(self._detector_meta)
+        if self.use_yolo and self.detector:
+            try:
+                if isinstance(self.detector, YOLOCouncilDetector):
+                    batch_detections, council_meta = self.detector.detect_batch(
+                        frames,
+                        conf=0.5,
+                        batch_size=self.yolo_batch_size,
+                        iou_threshold=self.council_iou_threshold,
+                    )
+                    detector_meta.update(council_meta)
+                else:
+                    # YOLOObjectDetector
+                    batch_detections = self.detector.detect_batch(
+                        frames,
+                        conf=0.5,
+                        batch_size=self.yolo_batch_size,
+                    )
+            except Exception as e:
+                logger.warning(f"Batch detection failed, falling back to per-frame: {e}")
+                batch_detections = None
+                detector_meta["batch_error"] = str(e)
 
         # Analyze each frame
         for i, frame in enumerate(frames):
@@ -434,7 +813,10 @@ class VideoAnalyzer:
             # Object detection
             objects = []
             if self.use_yolo and self.detector:
-                objects = self.detector.detect(frame, conf=0.5)
+                if batch_detections is not None and i < len(batch_detections):
+                    objects = batch_detections[i]
+                else:
+                    objects = self.detector.detect(frame, conf=0.5)
                 for obj in objects:
                     cls_name = obj["class"]
                     conf = obj["confidence"]
@@ -454,11 +836,25 @@ class VideoAnalyzer:
             scene, scene_features = self.scene_classifier.classify(frame)
             scene_types[scene] = scene_types.get(scene, 0) + 1
 
+            # Face emotion detection (optional)
+            faces: List[Dict] = []
+            if self.enable_emotion and self.emotion_detector and (i % emotion_stride == 0):
+                faces = self.emotion_detector.detect(frame)
+                for f in faces:
+                    emo = str(f.get("emotion", "unknown") or "unknown").strip().lower() or "unknown"
+                    emotion_counts[emo] = emotion_counts.get(emo, 0) + 1
+                    try:
+                        emotion_conf_sum[emo] = emotion_conf_sum.get(emo, 0.0) + float(f.get("confidence", 0.0) or 0.0)
+                    except Exception:
+                        pass
+                faces_total += len(faces)
+
             # Store frame analysis
             frame_analyses.append(FrameAnalysis(
                 frame_number=i,
                 timestamp=i / fps,
                 objects=objects,
+                faces=faces,
                 motion_detected=motion_detected,
                 motion_magnitude=motion_magnitude,
                 scene_features=scene_features,
@@ -492,10 +888,33 @@ class VideoAnalyzer:
             )
             activity = f"{scene_label.capitalize()} scene. No objects detected. {motion_part}"
 
+        dominant_emotion = None
+        if emotion_counts:
+            dominant_emotion = max(emotion_counts, key=emotion_counts.get)
+            activity = activity + f" Dominant emotion: {dominant_emotion}."
+
         confidence_scores = {
             "object_detection": 0.95 if self.use_yolo else 0.0,
             "motion_detection": 0.85 if motion_detected else 0.9,
             "scene_classification": 0.75,
+            "emotion_detection": 0.8 if faces_total > 0 else (0.0 if self.enable_emotion else 0.0),
+        }
+
+        meta = {
+            "detector": detector_meta,
+            "yolo_enabled": bool(self.use_yolo),
+            "council_enabled": bool(self.enable_council),
+            "emotion": {
+                **dict(self._emotion_meta),
+                "stride": int(emotion_stride),
+                "faces_total": int(faces_total),
+                "dominant": dominant_emotion,
+                "distribution": dict(emotion_counts),
+                "avg_confidence": {
+                    k: (float(emotion_conf_sum.get(k, 0.0)) / float(emotion_counts.get(k, 1)))
+                    for k in emotion_counts.keys()
+                },
+            },
         }
 
         return VideoAnalysisResult(
@@ -509,6 +928,7 @@ class VideoAnalyzer:
             activity_summary=activity,
             frames=frame_analyses,
             confidence_scores=confidence_scores,
+            meta=meta,
         )
 
 
@@ -524,5 +944,6 @@ def serialize_analysis(result: VideoAnalysisResult) -> Dict:
         "dominant_scene": result.dominant_scene,
         "activity_summary": result.activity_summary,
         "confidence_scores": result.confidence_scores,
+        "meta": result.meta,
         "frames_count": len(result.frames),
     }

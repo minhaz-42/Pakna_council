@@ -7,6 +7,7 @@ export function Sidebar() {
     activeSessionId,
     setActiveSessionId,
     createSession,
+    toggleSessionStar,
     loadSessionsFromDb,
     models,
     selectedModelId,
@@ -48,7 +49,12 @@ export function Sidebar() {
 
   const filteredSessions = sessions
     .slice()
-    .sort((a, b) => Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso))
+    .sort((a, b) => {
+      const as = Boolean(a.starred);
+      const bs = Boolean(b.starred);
+      if (as !== bs) return as ? -1 : 1;
+      return Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso);
+    })
     .filter((s) => (s.title || "").toLowerCase().includes(sessionQuery.trim().toLowerCase()));
 
   const displaySessions = showAllSessions ? filteredSessions : filteredSessions.slice(0, sessionLimit);
@@ -159,6 +165,37 @@ export function Sidebar() {
                         </div>
 
                         <div className="ml-3 shrink-0 flex flex-col items-end">
+                          <button
+                            type="button"
+                            aria-label={s.starred ? "Unstar session" : "Star session"}
+                            title={s.starred ? "Unstar" : "Star"}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              toggleSessionStar(s.id);
+                            }}
+                            className={
+                              "mb-1 inline-flex items-center justify-center rounded-md border px-2 py-1 text-xs transition-colors " +
+                              (s.starred
+                                ? "border-council-blue/40 bg-council-blue/10 text-council-blue"
+                                : "border-council-border bg-black/10 text-council-muted hover:text-council-text")
+                            }
+                          >
+                            <svg
+                              className="h-4 w-4"
+                              viewBox="0 0 24 24"
+                              fill={s.starred ? "currentColor" : "none"}
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              aria-hidden="true"
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                d="M11.48 3.499a.9.9 0 011.04 0l2.647 1.922a.9.9 0 00.529.17h3.271a.9.9 0 01.529 1.63l-2.647 1.922a.9.9 0 00-.327 1.007l1.01 3.11a.9.9 0 01-1.386 1.007l-2.647-1.922a.9.9 0 00-1.058 0l-2.647 1.922a.9.9 0 01-1.386-1.007l1.01-3.11a.9.9 0 00-.327-1.007L4.504 7.221a.9.9 0 01.529-1.63h3.271a.9.9 0 00.529-.17L11.48 3.5z"
+                              />
+                            </svg>
+                          </button>
                           <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${isMath ? "bg-rose-600 text-white" : "bg-council-blue text-white"}`}>
                             {isMath ? "MATH" : "COUNCIL"}
                           </span>

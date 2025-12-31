@@ -46,6 +46,8 @@ class StartVideoView(APIView):
 def sse_stream_generator(job_id: str):
     import time
     
+    EVENT_LOG_KEY = "_event_log"
+    
     channel = f"video:job:{job_id}"
     pubsub = None
     use_redis = False
@@ -60,15 +62,45 @@ def sse_stream_generator(job_id: str):
             use_redis = False
     last_db_check = time.time()
     
+    last_seq = -1
+
     try:
-        # First, check DB immediately for already-completed jobs
+        # Replay persisted event history for late connections.
+        replayed_any = False
         try:
             job = VideoJob.objects.get(id=job_id)
+            params = job.params if isinstance(job.params, dict) else {}
+            log = params.get(EVENT_LOG_KEY)
+            if isinstance(log, list) and log:
+                try:
+                    log = sorted([e for e in log if isinstance(e, dict)], key=lambda e: int(e.get("seq") or 0))
+                except Exception:
+                    log = [e for e in log if isinstance(e, dict)]
+                for e in log:
+                    try:
+                        seq = int(e.get("seq") or 0)
+                    except Exception:
+                        seq = 0
+                    if seq <= last_seq:
+                        continue
+                    ev_name = e.get("event") or "message"
+                    payload = e.get("payload")
+                    if not isinstance(payload, dict):
+                        payload = {"raw": payload}
+                    payload = dict(payload)
+                    payload.setdefault("_seq", seq)
+                    yield format_sse(ev_name, payload)
+                    last_seq = max(last_seq, seq)
+                    replayed_any = True
+
+            # If job is already terminal, finish after replay (or emit a minimal terminal event if no log exists).
             if job.status == "complete" and job.result_url:
-                yield format_sse("complete", {"result_url": job.result_url})
+                if not replayed_any:
+                    yield format_sse("complete", {"result_url": job.result_url})
                 return
-            elif job.status == "failed":
-                yield format_sse("error", {"error": job.error or "Job failed"})
+            if job.status == "failed":
+                if not replayed_any:
+                    yield format_sse("error", {"error": job.error or "Job failed"})
                 return
         except VideoJob.DoesNotExist:
             pass
@@ -90,17 +122,41 @@ def sse_stream_generator(job_id: str):
                     last_db_check = now
                     try:
                         job = VideoJob.objects.get(id=job_id)
-                        # Provide lightweight progress updates from DB when available
-                        if job.status in ("planning", "submitted", "running"):
-                            payload = {"status": job.status}
-                            if isinstance(job.params, dict):
-                                pct = job.params.get("progress_percent")
-                                msg = job.params.get("progress_message")
-                                if pct is not None:
-                                    payload["percent"] = pct
-                                if msg:
-                                    payload["message"] = msg
-                            yield format_sse("progress", payload)
+                        # Prefer emitting persisted events from the DB-backed replay log.
+                        params = job.params if isinstance(job.params, dict) else {}
+                        log = params.get(EVENT_LOG_KEY)
+                        if isinstance(log, list) and log:
+                            try:
+                                log = sorted([e for e in log if isinstance(e, dict)], key=lambda e: int(e.get("seq") or 0))
+                            except Exception:
+                                log = [e for e in log if isinstance(e, dict)]
+                            for e in log:
+                                try:
+                                    seq = int(e.get("seq") or 0)
+                                except Exception:
+                                    seq = 0
+                                if seq <= last_seq:
+                                    continue
+                                ev_name = e.get("event") or "message"
+                                payload = e.get("payload")
+                                if not isinstance(payload, dict):
+                                    payload = {"raw": payload}
+                                payload = dict(payload)
+                                payload.setdefault("_seq", seq)
+                                yield format_sse(ev_name, payload)
+                                last_seq = max(last_seq, seq)
+                        else:
+                            # Legacy fallback when no event log exists: emit lightweight progress snapshot.
+                            if job.status in ("planning", "submitted", "running"):
+                                payload = {"status": job.status}
+                                if isinstance(job.params, dict):
+                                    pct = job.params.get("progress_percent")
+                                    msg = job.params.get("progress_message")
+                                    if pct is not None:
+                                        payload["percent"] = pct
+                                    if msg:
+                                        payload["message"] = msg
+                                yield format_sse("progress", payload)
                         if job.status == "complete" and job.result_url:
                             yield format_sse("complete", {"result_url": job.result_url})
                             return
@@ -124,6 +180,19 @@ def sse_stream_generator(job_id: str):
                 parsed = json.loads(payload)
                 event_name = parsed.get("event") or "message"
                 event_payload = parsed.get("payload") if isinstance(parsed.get("payload"), dict) else {"raw": parsed.get("payload")}
+                # De-dupe against replayed DB events when seq is available.
+                seq = parsed.get("seq")
+                try:
+                    seq_int = int(seq) if seq is not None else None
+                except Exception:
+                    seq_int = None
+                if seq_int is not None:
+                    if seq_int <= last_seq:
+                        continue
+                    last_seq = max(last_seq, seq_int)
+                    if isinstance(event_payload, dict):
+                        event_payload = dict(event_payload)
+                        event_payload.setdefault("_seq", seq_int)
                 yield format_sse(event_name, event_payload)
                 if event_name == "complete":
                     return

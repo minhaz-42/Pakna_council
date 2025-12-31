@@ -44,4 +44,5 @@ export type ChatSession = {
   dbId?: string;
   title: string;
   createdAtIso: string;
+  starred?: boolean;
 };

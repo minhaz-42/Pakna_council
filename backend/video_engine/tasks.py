@@ -7,6 +7,63 @@ from django.utils import timezone
 from django.conf import settings
 
 
+_EVENT_LOG_KEY = "_event_log"
+_EVENT_SEQ_KEY = "_event_seq"
+_EVENT_LOG_MAX_EVENTS = 200
+_EVENT_LOG_MAX_EVENT_CHARS = 50_000
+
+
+def _safe_jsonable(value: Any) -> Any:
+    """Best-effort conversion to JSON-serializable structure.
+
+    Avoids storing extremely large payloads in VideoJob.params.
+    """
+    try:
+        json.dumps(value, default=str)
+        return value
+    except Exception:
+        return str(value)
+
+
+def _maybe_trim_event_payload(event: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    safe = _safe_jsonable(payload)
+    if not isinstance(safe, dict):
+        safe = {"raw": safe}
+    try:
+        s = json.dumps(safe, default=str)
+        if len(s) <= _EVENT_LOG_MAX_EVENT_CHARS:
+            return safe
+        # Keep a small subset when too large.
+        trimmed: Dict[str, Any] = {}
+        for k in ("percent", "message", "status", "result_url", "error"):
+            if k in safe:
+                trimmed[k] = safe.get(k)
+        trimmed["_note"] = f"payload trimmed for event '{event}'"
+        return trimmed
+    except Exception:
+        return {"_note": f"payload unavailable for event '{event}'"}
+
+
+def _should_log_event(event: str, payload: Dict[str, Any]) -> bool:
+    """Decide whether to keep event in DB-backed replay log.
+
+    We store all non-progress lifecycle events, and only selected progress events
+    to keep the log small and useful.
+    """
+    if event in {"planning", "plan", "prompt", "start", "complete", "error"}:
+        return True
+    if event != "progress":
+        return False
+    percent = payload.get("percent") if isinstance(payload, dict) else None
+    try:
+        p = int(float(percent))
+    except Exception:
+        return False
+    if p in {0, 1, 2, 3, 4, 99, 100}:
+        return True
+    return (p % 5) == 0
+
+
 def _clamp_int(value, lo: int, hi: int, default: int) -> int:
     try:
         return max(lo, min(hi, int(float(value))))
@@ -78,10 +135,10 @@ except Exception:
 
 def publish_event(job_id: str, event: str, payload: Dict[str, Any], event_id: str | None = None):
     channel = f"video:job:{job_id}"
-    msg = {"event": event, "payload": payload, "timestamp": timezone.now().isoformat()}
+    msg: Dict[str, Any] = {"event": event, "payload": payload, "timestamp": timezone.now().isoformat()}
 
-    # Best-effort: persist progress into DB so the SSE fallback (DB polling) can show updates
-    # even when Redis isn't available.
+    # Best-effort: persist progress + a bounded event log into DB so SSE can replay
+    # meaningful progress even when clients connect late or Redis isn't available.
     try:
         job = VideoJob.objects.filter(id=job_id).first()
         if job is not None:
@@ -93,6 +150,26 @@ def publish_event(job_id: str, event: str, payload: Dict[str, Any], event_id: st
                     params["progress_message"] = payload.get("message")
                 if "status" in payload and payload.get("status"):
                     params["progress_status"] = payload.get("status")
+
+            # Append to replay log (bounded) with a monotonic seq number.
+            seq = int(params.get(_EVENT_SEQ_KEY) or 0) + 1
+            params[_EVENT_SEQ_KEY] = seq
+            msg["seq"] = seq
+            if _should_log_event(event, payload if isinstance(payload, dict) else {}):
+                log = params.get(_EVENT_LOG_KEY)
+                if not isinstance(log, list):
+                    log = []
+                log.append(
+                    {
+                        "seq": seq,
+                        "event": event,
+                        "payload": _maybe_trim_event_payload(event, payload if isinstance(payload, dict) else {"raw": payload}),
+                        "timestamp": msg["timestamp"],
+                    }
+                )
+                if len(log) > _EVENT_LOG_MAX_EVENTS:
+                    log = log[-_EVENT_LOG_MAX_EVENTS :]
+                params[_EVENT_LOG_KEY] = log
             job.params = params
             job.save(update_fields=["params", "updated_at"])
     except Exception:

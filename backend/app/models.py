@@ -138,14 +138,20 @@ class VisionAnalysisJob(models.Model):
     video_file = models.FileField(upload_to="vision_inputs/", null=True, blank=True)
     video_source = models.CharField(
         max_length=20,
-        choices=[("upload", "Upload"), ("webcam", "Webcam")],
+        choices=[("upload", "Upload"), ("webcam", "Webcam"), ("multicam", "Multi-camera")],
         default="upload"
     )
+
+    # Multi-camera (laptop) capture
+    camera_indices = models.JSONField(default=list, blank=True)
     
     # Parameters
     target_fps = models.FloatField(default=15.0)
     max_duration = models.FloatField(default=10.0)  # seconds
     enable_yolo = models.BooleanField(default=True)
+    enable_council = models.BooleanField(default=False)
+    council_models = models.JSONField(default=list, blank=True)
+    enable_emotion = models.BooleanField(default=False)
     annotate_output = models.BooleanField(default=True)
     interpolate_frames = models.BooleanField(default=False)
     

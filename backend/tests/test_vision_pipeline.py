@@ -28,6 +28,7 @@ SceneClassifier = vision_pipeline.SceneClassifier
 VideoAnalyzer = vision_pipeline.VideoAnalyzer
 serialize_analysis = vision_pipeline.serialize_analysis
 VideoGenerationPipeline = video_generation.VideoGenerationPipeline
+build_multicam_grid_frames_annotated = getattr(video_generation, "build_multicam_grid_frames_annotated", None)
 
 
 @pytest.fixture
@@ -256,6 +257,23 @@ class TestEndToEndPipeline:
             # Verification
             assert Path(video_path).exists()
             assert Path(video_path).stat().st_size > 0
+
+
+class TestMulticamHelpers:
+    def test_build_multicam_grid_frames_annotated(self, sample_frames):
+        if build_multicam_grid_frames_annotated is None:
+            pytest.skip("Multicam helper not available")
+
+        analyzer = VideoAnalyzer(use_yolo=False)
+        res_a = analyzer.analyze(sample_frames, fps=15.0)
+        res_b = analyzer.analyze(list(reversed(sample_frames)), fps=15.0)
+
+        streams = [sample_frames, list(reversed(sample_frames))]
+        out = build_multicam_grid_frames_annotated(streams, [res_a, res_b], tile_size=(160, 120))
+
+        assert len(out) == len(sample_frames)
+        assert isinstance(out[0], np.ndarray)
+        assert out[0].shape == (120, 320, 3)
 
 
 if __name__ == "__main__":

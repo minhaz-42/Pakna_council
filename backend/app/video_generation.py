@@ -345,21 +345,11 @@ class VideoConstructor:
     def add_frame_annotations(
         frame: np.ndarray,
         detections: List[Dict],
+        faces: Optional[List[Dict]] = None,
         scene_info: str = "",
         motion_magnitude: float = 0.0,
     ) -> np.ndarray:
-        """
-        Add bounding boxes and annotations to frame.
-        
-        Args:
-            frame: Input frame
-            detections: List of detection dicts
-            scene_info: Scene description
-            motion_magnitude: Motion magnitude for visualization
-            
-        Returns:
-            Annotated frame
-        """
+        """Add bounding boxes and annotations to frame."""
         annotated = frame.copy()
         h, w = frame.shape[:2]
 
@@ -369,10 +359,8 @@ class VideoConstructor:
             confidence = det["confidence"]
             class_name = det["class"]
 
-            # Draw box
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
-            # Draw label
             label = f"{class_name} {confidence:.2f}"
             label_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)[0]
             cv2.rectangle(
@@ -380,6 +368,47 @@ class VideoConstructor:
                 (x1, y1 - label_size[1] - 4),
                 (x1 + label_size[0], y1),
                 (0, 255, 0),
+                -1,
+            )
+            cv2.putText(
+                annotated,
+                label,
+                (x1, y1 - 2),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 0, 0),
+                1,
+            )
+
+        # Draw face emotion boxes
+        for face in (faces or []):
+            box = face.get("box")
+            if not box or len(box) != 4:
+                continue
+            x1, y1, x2, y2 = box
+            x1, y1 = int(x1), int(y1)
+            x2, y2 = int(x2), int(y2)
+            x1, y1 = max(0, min(w - 1, x1)), max(0, min(h - 1, y1))
+            x2, y2 = max(0, min(w - 1, x2)), max(0, min(h - 1, y2))
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            emotion = str(face.get("emotion", "") or "").strip() or "emotion"
+            try:
+                conf = float(face.get("confidence", 0.0) or 0.0)
+            except Exception:
+                conf = 0.0
+
+            # Blue-ish box for faces
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 180, 0), 2)
+
+            label = f"{emotion} {conf:.2f}" if conf > 0 else emotion
+            label_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)[0]
+            cv2.rectangle(
+                annotated,
+                (x1, max(0, y1 - label_size[1] - 4)),
+                (x1 + label_size[0], y1),
+                (255, 180, 0),
                 -1,
             )
             cv2.putText(
@@ -416,6 +445,232 @@ class VideoConstructor:
             )
 
         return annotated
+
+
+def _grid_dims(n: int) -> tuple[int, int]:
+    """Choose a compact grid for up to ~9 tiles."""
+    if n <= 1:
+        return 1, 1
+    if n <= 2:
+        return 1, 2
+    if n <= 4:
+        return 2, 2
+    if n <= 6:
+        return 2, 3
+    return 3, 3
+
+
+def build_multicam_grid_frames(
+    streams: list[list[np.ndarray]],
+    tile_size: tuple[int, int] = (320, 240),
+) -> list[np.ndarray]:
+    """Tile multiple frame streams into a single grid video.
+
+    Streams are aligned by the shortest stream length.
+    """
+    if not streams or not all(streams):
+        raise ValueError("No frames provided")
+
+    n = len(streams)
+    rows, cols = _grid_dims(n)
+    tile_w, tile_h = int(tile_size[0]), int(tile_size[1])
+
+    t = min(len(s) for s in streams)
+    out: list[np.ndarray] = []
+    for i in range(t):
+        tiles: list[np.ndarray] = []
+        for s in streams:
+            frame = s[i]
+            resized = cv2.resize(frame, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+            tiles.append(resized)
+
+        # Pad missing tiles with black
+        while len(tiles) < rows * cols:
+            tiles.append(np.zeros((tile_h, tile_w, 3), dtype=np.uint8))
+
+        # Stitch rows
+        row_imgs: list[np.ndarray] = []
+        for r in range(rows):
+            row_tiles = tiles[r * cols : (r + 1) * cols]
+            row_imgs.append(np.concatenate(row_tiles, axis=1))
+
+        out.append(np.concatenate(row_imgs, axis=0))
+    return out
+
+
+def _scale_detections(
+    detections: List[Dict],
+    scale_x: float,
+    scale_y: float,
+    max_w: int,
+    max_h: int,
+) -> List[Dict]:
+    scaled: List[Dict] = []
+    for det in detections or []:
+        box = det.get("box")
+        if not box or len(box) != 4:
+            continue
+        x1, y1, x2, y2 = box
+        sx1 = int(round(float(x1) * scale_x))
+        sy1 = int(round(float(y1) * scale_y))
+        sx2 = int(round(float(x2) * scale_x))
+        sy2 = int(round(float(y2) * scale_y))
+
+        sx1 = max(0, min(max_w - 1, sx1))
+        sy1 = max(0, min(max_h - 1, sy1))
+        sx2 = max(0, min(max_w - 1, sx2))
+        sy2 = max(0, min(max_h - 1, sy2))
+        if sx2 <= sx1 or sy2 <= sy1:
+            continue
+
+        scaled.append({
+            "class": det.get("class", ""),
+            "confidence": float(det.get("confidence", 0.0)),
+            "box": [sx1, sy1, sx2, sy2],
+        })
+    return scaled
+
+
+def _scale_faces(
+    faces: List[Dict],
+    scale_x: float,
+    scale_y: float,
+    max_w: int,
+    max_h: int,
+) -> List[Dict]:
+    scaled: List[Dict] = []
+    for f in faces or []:
+        box = f.get("box")
+        if not box or len(box) != 4:
+            continue
+        x1, y1, x2, y2 = box
+        sx1 = int(round(float(x1) * scale_x))
+        sy1 = int(round(float(y1) * scale_y))
+        sx2 = int(round(float(x2) * scale_x))
+        sy2 = int(round(float(y2) * scale_y))
+
+        sx1 = max(0, min(max_w - 1, sx1))
+        sy1 = max(0, min(max_h - 1, sy1))
+        sx2 = max(0, min(max_w - 1, sx2))
+        sy2 = max(0, min(max_h - 1, sy2))
+        if sx2 <= sx1 or sy2 <= sy1:
+            continue
+
+        scaled.append({
+            "emotion": str(f.get("emotion", "") or "").strip() or "unknown",
+            "confidence": float(f.get("confidence", 0.0) or 0.0),
+            "box": [sx1, sy1, sx2, sy2],
+        })
+    return scaled
+
+
+def build_multicam_grid_frames_annotated(
+    streams: list[list[np.ndarray]],
+    per_camera_results: list,
+    tile_size: tuple[int, int] = (320, 240),
+    show_camera_labels: bool = True,
+    camera_labels: Optional[list] = None,
+) -> list[np.ndarray]:
+    """Tile multiple frame streams into a single grid video with annotations.
+
+    Expects per_camera_results[i].frames[j].objects to exist.
+    Boxes are scaled to the resized tile.
+    """
+    if not streams or not all(streams):
+        raise ValueError("No frames provided")
+
+    if len(streams) != len(per_camera_results):
+        raise ValueError("streams and per_camera_results must match in length")
+
+    if camera_labels is not None and len(camera_labels) != len(streams):
+        raise ValueError("camera_labels must match streams length")
+
+    n = len(streams)
+    rows, cols = _grid_dims(n)
+    tile_w, tile_h = int(tile_size[0]), int(tile_size[1])
+
+    t = min(len(s) for s in streams)
+    out: list[np.ndarray] = []
+    for frame_idx in range(t):
+        tiles: list[np.ndarray] = []
+        for cam_idx, stream in enumerate(streams):
+            frame = stream[frame_idx]
+            src_h, src_w = frame.shape[:2]
+            resized = cv2.resize(frame, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+
+            dets: List[Dict] = []
+            faces: List[Dict] = []
+            motion_mag: float = 0.0
+            scene_info: str = ""
+            try:
+                analysis = per_camera_results[cam_idx]
+                if frame_idx < len(getattr(analysis, "frames", [])):
+                    fa = analysis.frames[frame_idx]
+                    dets = getattr(fa, "objects", []) or []
+                    faces = getattr(fa, "faces", []) or []
+                    motion_mag = float(getattr(fa, "motion_magnitude", 0.0) or 0.0)
+                scene_info = str(getattr(analysis, "dominant_scene", ""))
+            except Exception:
+                pass
+
+            scaled = _scale_detections(
+                dets,
+                scale_x=(tile_w / float(src_w)) if src_w else 1.0,
+                scale_y=(tile_h / float(src_h)) if src_h else 1.0,
+                max_w=tile_w,
+                max_h=tile_h,
+            )
+
+            scaled_faces = _scale_faces(
+                faces,
+                scale_x=(tile_w / float(src_w)) if src_w else 1.0,
+                scale_y=(tile_h / float(src_h)) if src_h else 1.0,
+                max_w=tile_w,
+                max_h=tile_h,
+            )
+
+            annotated = VideoConstructor.add_frame_annotations(
+                resized,
+                scaled,
+                faces=scaled_faces,
+                scene_info=scene_info,
+                motion_magnitude=motion_mag,
+            )
+
+            if show_camera_labels:
+                cam_label = camera_labels[cam_idx] if camera_labels is not None else cam_idx
+                label = f"Cam {cam_label}"
+                # Black outline for readability
+                cv2.putText(
+                    annotated,
+                    label,
+                    (8, tile_h - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 0, 0),
+                    3,
+                )
+                cv2.putText(
+                    annotated,
+                    label,
+                    (8, tile_h - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (255, 255, 255),
+                    1,
+                )
+            tiles.append(annotated)
+
+        while len(tiles) < rows * cols:
+            tiles.append(np.zeros((tile_h, tile_w, 3), dtype=np.uint8))
+
+        row_imgs: list[np.ndarray] = []
+        for r in range(rows):
+            row_tiles = tiles[r * cols : (r + 1) * cols]
+            row_imgs.append(np.concatenate(row_tiles, axis=1))
+        out.append(np.concatenate(row_imgs, axis=0))
+
+    return out
 
 
 class VideoGenerationPipeline:
@@ -463,11 +718,13 @@ class VideoGenerationPipeline:
             if i < len(analysis_result.frames):
                 frame_analysis = analysis_result.frames[i]
                 detections = frame_analysis.objects
+                faces = getattr(frame_analysis, "faces", []) or []
                 scene_info = frame_analysis.scene_features.get(
                     "scene", analysis_result.dominant_scene
                 )
             else:
                 detections = []
+                faces = []
                 scene_info = analysis_result.dominant_scene
 
             # Apply object consistency if motion detected
@@ -475,6 +732,7 @@ class VideoGenerationPipeline:
                 output_frame = self.constructor.add_frame_annotations(
                     frame,
                     detections,
+                    faces=faces,
                     scene_info=scene_info,
                     motion_magnitude=frame_analysis.motion_magnitude if i < len(analysis_result.frames) else 0.0,
                 )

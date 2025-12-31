@@ -17,6 +17,14 @@ db.sqlite3
 # Runtime logs
 backend/a1111.log
 
+# Django runtime/generated files
+backend/media/
+backend/staticfiles/
+
+# Model weights / large binaries
+*.pt
+yolov8*.pt
+
 # Node & frontend
 node_modules/
 dist/

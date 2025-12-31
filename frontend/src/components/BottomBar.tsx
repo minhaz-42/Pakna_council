@@ -459,14 +459,16 @@ export function BottomBar() {
         if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
           const devs = await navigator.mediaDevices.enumerateDevices();
           const hasMic = devs.some((d) => d && d.kind === "audioinput");
-          if (mounted) setMicAvailable(hasMic);
+          // Do NOT conclude "no mic" from device enumeration alone.
+          // Many browsers (esp. macOS) hide audioinput until permission is granted.
+          if (mounted) setMicAvailable(hasMic ? true : null);
           const update = async () => {
             try {
               const newDevs = await navigator.mediaDevices.enumerateDevices();
               const has = newDevs.some((d) => d && d.kind === "audioinput");
-              if (mounted) setMicAvailable(has);
+              if (mounted) setMicAvailable(has ? true : null);
             } catch {
-              // ignore
+              if (mounted) setMicAvailable(null);
             }
           };
           try {
@@ -487,7 +489,7 @@ export function BottomBar() {
           if (mounted) setMicAvailable(null);
         }
       } catch {
-        if (mounted) setMicAvailable(false);
+        if (mounted) setMicAvailable(null);
       }
     })();
     return () => {
@@ -496,12 +498,6 @@ export function BottomBar() {
   }, []);
 
   const toggleVoice = async () => {
-    // If we already know there's no mic, be explicit and avoid prompting permissions.
-    if (micAvailable === false) {
-      showNote("No microphone found. Check input device settings.");
-      return;
-    }
-
     const SR = (window.SpeechRecognition || window.webkitSpeechRecognition) as
       | (new () => SpeechRecognition)
       | undefined;
@@ -542,8 +538,33 @@ export function BottomBar() {
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       for (const track of stream.getTracks()) track.stop();
-    } catch {
-      showNote("Microphone permission denied/blocked. Allow mic access in the browser site settings.");
+
+      // Permission granted. Refresh device list so UI can accurately reflect mic presence.
+      try {
+        const devs = await navigator.mediaDevices.enumerateDevices?.();
+        const hasMic = Array.isArray(devs) && devs.some((d) => d && d.kind === "audioinput");
+        setMicAvailable(hasMic ? true : null);
+      } catch {
+        // ignore
+      }
+    } catch (e) {
+      const anyErr = e as unknown as { name?: string; message?: string };
+      const name = typeof anyErr?.name === "string" ? anyErr.name : "";
+
+      if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        setMicAvailable(false);
+        showNote("No microphone found. Check input device settings.");
+      } else if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        // Permission can be temporarily blocked; don't permanently mark as "no mic".
+        setMicAvailable(null);
+        showNote("Microphone permission denied/blocked. Allow mic access in the browser site settings.");
+      } else if (name === "NotReadableError" || name === "TrackStartError") {
+        setMicAvailable(null);
+        showNote("Microphone is busy/unavailable (another app may be using it). Close other apps and retry.");
+      } else {
+        setMicAvailable(null);
+        showNote("Could not access microphone. Check mic permission and system input settings.");
+      }
       voiceWantedRef.current = false;
       return;
     }
@@ -686,10 +707,14 @@ export function BottomBar() {
               onClick={() => {
                 toggleVoice();
               }}
-              disabled={micAvailable === false}
-              title={micAvailable === false ? "No microphone found. Check input device settings." : undefined}
+                  disabled={false}
+                  title={
+                    micAvailable === false
+                      ? "No microphone detected. Click to retry after checking browser/OS mic permissions."
+                      : undefined
+                  }
             >
-              {micAvailable === false ? "Voice (no mic)" : voiceOn ? "Listening…" : "Voice"}
+                  {voiceOn ? "Listening…" : "Voice"}
             </button>
             {micAvailable === false ? (
               <div className="text-[11px] text-council-red">No microphone detected</div>

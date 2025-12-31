@@ -127,6 +127,8 @@ type CouncilState = {
   loadMessagesFromDb: (sessionId?: string) => Promise<void>;
 
   createSession: () => void;
+  toggleSessionStar: (sessionId: string) => void;
+  createStarredVisionSession: (opts: { title?: string; initialMessage: string }) => void;
   setActiveSessionId: (id: string) => void;
   setMode: (mode: CouncilMode) => void;
   setCouncilType: (councilType: CouncilType) => Promise<void>;
@@ -393,10 +395,16 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
             return;
           }
 
-          const active = get().activeSessionId;
-          const nextActive = normalized.some((s) => s.id === active) ? active : normalized[0].id;
-          set({ sessions: normalized, activeSessionId: nextActive });
-          await get().loadMessagesFromDb(nextActive);
+                const starredById = new Map(
+                  (get().sessions || []).filter((s) => Boolean(s.starred)).map((s) => [s.id, true] as const)
+                );
+                const merged = normalized.map((s) => ({ ...s, starred: starredById.get(s.id) ? true : undefined }));
+
+                const nextActive = merged.find((s: ChatSession) => s.id === get().activeSessionId)?.id
+                  ?? merged[0]?.id
+                  ?? get().activeSessionId;
+
+                set({ sessions: merged, activeSessionId: nextActive });
         } catch {
           // ignore (fallback to local persisted sessions)
         }
@@ -477,6 +485,65 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
             createdAtIso: nowIso(),
           };
           set((state) => ({ sessions: [session, ...state.sessions], activeSessionId: session.id }));
+        })();
+      },
+
+      toggleSessionStar: (sessionId) => {
+        const sid = (sessionId || "").trim();
+        if (!sid) return;
+        set((state) => ({
+          sessions: state.sessions.map((s) =>
+            s.id === sid ? { ...s, starred: !Boolean(s.starred) } : s
+          ),
+        }));
+      },
+
+      createStarredVisionSession: (opts) => {
+        const initialMessage = (opts?.initialMessage || "").trim();
+        if (!initialMessage) return;
+        const title = (opts?.title || "Vision Pipeline").trim() || "Vision Pipeline";
+
+        void (async () => {
+          // Try DB-backed session first.
+          try {
+            const headers: Record<string,string> = { "Content-Type": "application/json" };
+            if (get().authToken) headers.Authorization = `Bearer ${get().authToken}`;
+            const res = await fetch("/api/db/sessions/", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ title }),
+            });
+            const payload = await res.json().catch(() => null);
+            const s = payload?.session;
+            if (res.ok && s?.id) {
+              const session: ChatSession = {
+                id: String(s.id),
+                dbId: String(s.id),
+                title: typeof s?.title === "string" ? s.title : title,
+                createdAtIso: typeof s?.createdAtIso === "string" ? s.createdAtIso : nowIso(),
+                starred: true,
+              };
+              set((state) => ({ sessions: [session, ...state.sessions], activeSessionId: session.id }));
+              get().setView("chat");
+              await get().loadMessagesFromDb(session.id);
+              // This will start the chat based on the vision result.
+              get().sendUserMessage(initialMessage);
+              return;
+            }
+          } catch {
+            // ignore
+          }
+
+          // Fallback (local-only)
+          const session: ChatSession = {
+            id: uid("s"),
+            title,
+            createdAtIso: nowIso(),
+            starred: true,
+          };
+          set((state) => ({ sessions: [session, ...state.sessions], activeSessionId: session.id }));
+          get().setView("chat");
+          get().sendUserMessage(initialMessage);
         })();
       },
 
