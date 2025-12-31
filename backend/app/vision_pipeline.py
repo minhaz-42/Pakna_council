@@ -627,16 +627,69 @@ class YOLOCouncilDetector:
                 per_model[name] = fut.result()
 
         fused: List[List[Dict]] = []
+        votes_per_model: Dict[str, int] = {name: 0 for name in self.model_names}
+        fused_total = 0
+        per_model_total_detections: Dict[str, int] = {name: 0 for name in self.model_names}
+
+        # Precompute per-model detection counts (helpful for UI/debugging).
+        for model_name in self.model_names:
+            dets = per_model.get(model_name, [])
+            try:
+                per_model_total_detections[model_name] = int(sum(len(x or []) for x in dets))
+            except Exception:
+                per_model_total_detections[model_name] = 0
+
         for idx in range(len(frames)):
             all_dets: List[Dict] = []
             for model_name in self.model_names:
                 all_dets.extend(per_model.get(model_name, [[]] * len(frames))[idx])
-            fused.append(_nms_fuse_detections(all_dets, iou_threshold=iou_threshold))
+            fused_frame = _nms_fuse_detections(all_dets, iou_threshold=iou_threshold)
+            fused.append(fused_frame)
+
+            # Voting: a model votes for a fused detection if it produced a matching
+            # detection of the same class with IoU >= iou_threshold.
+            for det in fused_frame:
+                det_cls = det.get("class")
+                det_box = det.get("box")
+                if not det_cls or not det_box or len(det_box) != 4:
+                    continue
+
+                for model_name in self.model_names:
+                    model_dets = per_model.get(model_name, [[]] * len(frames))[idx] or []
+                    voted = False
+                    for md in model_dets:
+                        if md.get("class") != det_cls:
+                            continue
+                        mbox = md.get("box")
+                        if not mbox or len(mbox) != 4:
+                            continue
+                        if _box_iou(det_box, mbox) >= float(iou_threshold):
+                            voted = True
+                            break
+                    if voted:
+                        votes_per_model[model_name] = int(votes_per_model.get(model_name, 0)) + 1
+
+            fused_total += len(fused_frame)
+
+        max_votes = 0
+        winners: List[str] = []
+        if votes_per_model:
+            max_votes = max(int(v) for v in votes_per_model.values())
+            winners = [k for k, v in votes_per_model.items() if int(v) == int(max_votes) and int(max_votes) > 0]
 
         meta = {
             "models": self.model_names,
             "fusion": "nms",
             "iou_threshold": float(iou_threshold),
+            "votes": {
+                "per_model": dict(votes_per_model),
+                "winner": (winners[0] if winners else None),
+                "winners": winners,
+                "max_votes": int(max_votes),
+                "total_fused_detections": int(fused_total),
+                "total_detections_per_model": dict(per_model_total_detections),
+                "method": "same_class_iou>=iou_threshold",
+            },
         }
         return fused, meta
 

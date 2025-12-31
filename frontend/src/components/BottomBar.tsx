@@ -687,203 +687,9 @@ export function BottomBar() {
   };
 
   return (
-    <div className="border-t border-council-border bg-council-panel/60 px-5 py-4 backdrop-blur">
+    <div className="border-t border-council-border bg-council-panel/60 px-5 py-2 backdrop-blur">
       <div className="mx-auto flex max-w-[1200px] flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-council-border bg-black/20 px-3 py-2 font-mono text-[11px] text-council-muted">
-          <div>Module on 8900-8010</div>
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="text-council-amber">Check: {modeLabel} &lt;{new Date().toLocaleTimeString()}&gt;</span>
-            <span>Processing results</span>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-2">
-            <button
-              className={
-                "rounded-md border border-council-border px-3 py-1 text-xs " +
-                (micAvailable === false ? "text-council-muted opacity-50 cursor-not-allowed" : "text-council-muted hover:text-council-text")
-              }
-              onClick={() => {
-                toggleVoice();
-              }}
-                  disabled={false}
-                  title={
-                    micAvailable === false
-                      ? "No microphone detected. Click to retry after checking browser/OS mic permissions."
-                      : undefined
-                  }
-            >
-                  {voiceOn ? "Listening…" : "Voice"}
-            </button>
-            {micAvailable === false ? (
-              <div className="text-[11px] text-council-red">No microphone detected</div>
-            ) : null}
-          </div>
-          <button
-            className={
-              "rounded-md px-3 py-1 text-xs " +
-              (webEnabled
-                ? "bg-council-blue font-semibold text-white"
-                : "border border-council-border text-council-muted hover:text-council-text")
-            }
-            onClick={() => {
-              toggleWebMode();
-            }}
-          >
-            Web
-          </button>
-
-          <button
-            className={
-              "rounded-md px-3 py-1 text-xs " +
-              (mediaMode === "image"
-                ? "bg-council-blue font-semibold text-white"
-                : "border border-council-border text-council-muted hover:text-council-text")
-            }
-            onClick={() => {
-              // cycle: off -> image -> video -> off
-              toggleMediaMode();
-              showNote(mediaMode !== "image" ? "Image generation ON" : "Image generation OFF");
-            }}
-            type="button"
-          >
-            Image Gen
-          </button>
-
-          <button
-            className={
-              "ml-2 rounded-md px-3 py-1 text-xs " +
-              (mediaMode === "video"
-                ? "bg-purple-600 text-white font-semibold"
-                : "border border-council-border text-council-muted hover:text-council-text")
-            }
-            onClick={() => {
-              // manually set to video (so user can directly enable video)
-              setMediaMode(mediaMode === "video" ? "off" : "video");
-              showNote(mediaMode !== "video" ? "Video generation ON" : "Video generation OFF");
-            }}
-            type="button"
-          >
-            Video Gen
-          </button>
-
-          <div className="mx-2 h-5 w-px bg-council-border" />
-
-          <div className="flex items-center gap-1 rounded-md border border-council-border bg-black/20 p-0.5">
-              <button
-                type="button"
-                className={
-                  "rounded px-2 py-1 text-xs font-semibold " +
-                  (councilType === "general"
-                    ? "bg-council-blue text-white"
-                    : "text-council-muted hover:text-council-text")
-                }
-                onClick={() => void setCouncilType("general")}
-              >
-                General
-              </button>
-              <button
-                type="button"
-                className={
-                  "rounded px-2 py-1 text-xs font-semibold " +
-                  (councilType === "math"
-                    ? "bg-council-blue text-white"
-                    : "text-council-muted hover:text-council-text")
-                }
-                onClick={() => void setCouncilType("math")}
-              >
-                Math
-              </button>
-            </div>
-
-          <div className="flex-1" />
-
-          {councilType === "math" ? (
-            <div className="mr-4 flex items-center gap-2">
-              <button
-                className={
-                  "rounded px-2 py-1 text-xs font-semibold " +
-                  (deepReasoning.enabled ? "bg-council-blue text-white" : "text-council-muted hover:text-council-text")
-                }
-                onClick={() => toggleDeepReasoning()}
-                title="Toggle deep reasoning"
-              >
-                🧠 Deep Reasoning
-              </button>
-              {deepReasoning.status === "fallback" && deepReasoning.fallbackReason ? (
-                <div className="text-[11px] text-council-amber">{deepReasoning.fallbackReason}</div>
-              ) : null}
-              {deepReasoning.status === "error" && deepReasoning.fallbackReason ? (
-                <div className="text-[11px] text-red-400">{deepReasoning.fallbackReason}</div>
-              ) : null}
-              {typeof errorMessage === "string" && errorMessage ? (
-                <div className="ml-2 flex items-center gap-2">
-                  <div className="text-[11px] text-red-400">{errorMessage}</div>
-                  <button
-                    className="text-[11px] underline text-council-blue"
-                    onClick={() => void setCouncilType("math")}
-                    title="Retry loading math models"
-                  >
-                    Retry
-                  </button>
-                  <button
-                    className="text-[11px] text-council-muted"
-                    onClick={() => setErrorMessage(null)}
-                    aria-label="Dismiss"
-                  >
-                    ✕
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          <button
-            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
-            onClick={regenerateLastPrompt}
-          >
-            Regenerate
-          </button>
-
-          <button
-            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
-            onClick={() => useCouncilStore.getState().setView("vision")}
-            type="button"
-          >
-            Vision Pipeline
-          </button>
-
-          {imageMode ? (
-            <select
-              value={imageModelTag}
-              onChange={(e) => setImageModelTag(e.target.value)}
-              className="rounded-md border border-council-border bg-black/30 px-2 py-1 text-xs text-council-text"
-            >
-              {defaultImageModels.map((m) => (
-                <option key={m.id} value={m.tag}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-          ) : null}
-
-          {imageMode ? (
-            <button
-              className={
-                "rounded-md px-3 py-1 text-xs " +
-                (imagePreset === "quality"
-                  ? "bg-council-blue font-semibold text-white"
-                  : "border border-council-border text-council-muted hover:text-council-text")
-              }
-              onClick={toggleImagePreset}
-              type="button"
-              title="Fast uses quick defaults; Quality uses higher settings"
-            >
-              {imagePreset === "quality" ? "Quality" : "Fast"}
-            </button>
-          ) : null}
-
+        <div className="rounded-lg border border-council-border bg-black/20 px-3 py-2">
           <input
             ref={fileInputRef}
             type="file"
@@ -903,50 +709,163 @@ export function BottomBar() {
             }}
           />
 
-          {!imageMode ? (
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
-              className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
-              onClick={() => fileInputRef.current?.click()}
+              className="rounded-md border border-council-border px-2 py-1 text-[11px] text-council-muted hover:text-council-text"
+              onClick={() => useCouncilStore.getState().setView("vision")}
               type="button"
             >
-              Image
+              Vision
             </button>
-          ) : null}
 
-          <button
-            className={
-              "rounded-md border px-3 py-1 text-xs " +
-              (cameraOn
-                ? "border-council-blue bg-council-blue/20 text-white"
-                : "border-council-border text-council-muted hover:text-council-text")
-            }
-            onClick={toggleCameraOn}
-            type="button"
-          >
-            Camera
-          </button>
-          <button
-            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
-            onClick={() => {
-              exportActiveSession();
-            }}
-          >
-            Export
-          </button>
-          <button
-            className="rounded-md border border-council-border px-3 py-1 text-xs text-council-muted hover:text-council-text"
-            onClick={() => {
-              // Clear placeholder (not requested to implement behavior yet)
-            }}
-          >
-            Clear
-          </button>
+            <div className="mx-1 h-4 w-px bg-council-border" />
+
+            <div className="flex items-center gap-1 rounded-md border border-council-border bg-black/20 p-0.5">
+              <button
+                type="button"
+                className={
+                  "rounded px-2 py-1 text-[11px] font-semibold " +
+                  (mediaMode === "off" ? "bg-council-blue text-white" : "text-council-muted hover:text-council-text")
+                }
+                onClick={() => setMediaMode("off")}
+                title="Chat"
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                className={
+                  "rounded px-2 py-1 text-[11px] font-semibold " +
+                  (mediaMode === "image" ? "bg-council-blue text-white" : "text-council-muted hover:text-council-text")
+                }
+                onClick={() => {
+                  setMediaMode(mediaMode === "image" ? "off" : "image");
+                  showNote(mediaMode !== "image" ? "Image generation ON" : "Image generation OFF");
+                }}
+                title="Image generation"
+              >
+                Image
+              </button>
+              <button
+                type="button"
+                className={
+                  "rounded px-2 py-1 text-[11px] font-semibold " +
+                  (mediaMode === "video" ? "bg-council-blue text-white" : "text-council-muted hover:text-council-text")
+                }
+                onClick={() => {
+                  setMediaMode(mediaMode === "video" ? "off" : "video");
+                  showNote(mediaMode !== "video" ? "Video generation ON" : "Video generation OFF");
+                }}
+                title="Video generation"
+              >
+                Video
+              </button>
+            </div>
+
+            {mediaMode === "image" ? (
+              <>
+                <select
+                  value={imageModelTag}
+                  onChange={(e) => setImageModelTag(e.target.value)}
+                  className="rounded-md border border-council-border bg-black/30 px-2 py-1 text-[11px] text-council-text"
+                  title="Image model"
+                >
+                  {defaultImageModels.map((m) => (
+                    <option key={m.id} value={m.tag}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  className={
+                    "rounded-md border px-2 py-1 text-[11px] font-semibold " +
+                    (imagePreset === "quality"
+                      ? "border-council-blue bg-council-blue/20 text-white"
+                      : "border-council-border text-council-muted hover:text-council-text")
+                  }
+                  onClick={toggleImagePreset}
+                  type="button"
+                  title="Fast vs Quality"
+                >
+                  {imagePreset === "quality" ? "Quality" : "Fast"}
+                </button>
+              </>
+            ) : null}
+
+            <div className="mx-1 h-4 w-px bg-council-border" />
+
+            <div className="flex items-center gap-1 rounded-md border border-council-border bg-black/20 p-0.5">
+              <button
+                type="button"
+                className={
+                  "rounded px-2 py-1 text-[11px] font-semibold " +
+                  (councilType === "general" ? "bg-council-blue text-white" : "text-council-muted hover:text-council-text")
+                }
+                onClick={() => void setCouncilType("general")}
+              >
+                General
+              </button>
+              <button
+                type="button"
+                className={
+                  "rounded px-2 py-1 text-[11px] font-semibold " +
+                  (councilType === "math" ? "bg-council-blue text-white" : "text-council-muted hover:text-council-text")
+                }
+                onClick={() => void setCouncilType("math")}
+              >
+                Math
+              </button>
+            </div>
+
+            {councilType === "math" ? (
+              <button
+                className={
+                  "rounded-md border px-2 py-1 text-[11px] font-semibold " +
+                  (deepReasoning.enabled
+                    ? "border-council-blue bg-council-blue/20 text-white"
+                    : "border-council-border text-council-muted hover:text-council-text")
+                }
+                onClick={() => toggleDeepReasoning()}
+                type="button"
+                title="Deep reasoning"
+              >
+                Deep
+              </button>
+            ) : null}
+
+            <div className="flex-1" />
+
+            <button
+              className="rounded-md border border-council-border px-2 py-1 text-[11px] text-council-muted hover:text-council-text"
+              onClick={regenerateLastPrompt}
+              type="button"
+            >
+              Regenerate
+            </button>
+            <button
+              className="rounded-md border border-council-border px-2 py-1 text-[11px] text-council-muted opacity-60 cursor-not-allowed"
+              onClick={() => {
+                // Clear placeholder (not requested to implement behavior yet)
+              }}
+              disabled
+              title="Clear is not implemented yet"
+              type="button"
+            >
+              Clear
+            </button>
+          </div>
         </div>
 
         {actionNote ? <div className="text-xs text-council-muted">{actionNote}</div> : null}
-        {imageMode && (imageError || imageProgressText) ? (
+        {mediaMode === "image" && (imageError || imageProgressText) ? (
           <div className="text-xs text-council-muted">
             {imageError ? <span className="text-council-red">{imageError}</span> : imageProgressText}
+          </div>
+        ) : null}
+        {mediaMode === "video" && (videoError || videoProgressText) ? (
+          <div className="text-xs text-council-muted">
+            {videoError ? <span className="text-council-red">{videoError}</span> : videoProgressText}
           </div>
         ) : null}
 
@@ -957,6 +876,92 @@ export function BottomBar() {
             submitComposer();
           }}
         >
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label={voiceOn ? "Voice listening" : "Voice"}
+              title={
+                micAvailable === false
+                  ? "No microphone detected. Check browser/OS mic permissions."
+                  : voiceOn
+                    ? "Voice listening"
+                    : "Voice"
+              }
+              disabled={micAvailable === false}
+              onClick={() => {
+                toggleVoice();
+              }}
+              className={
+                "inline-flex h-9 w-9 items-center justify-center rounded-md border text-council-muted transition-colors " +
+                (micAvailable === false
+                  ? "border-council-border opacity-50 cursor-not-allowed"
+                  : voiceOn
+                    ? "border-council-blue bg-council-blue/20 text-white"
+                    : "border-council-border hover:text-council-text")
+              }
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 14a3 3 0 003-3V6a3 3 0 10-6 0v5a3 3 0 003 3z" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M19 11a7 7 0 01-14 0" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 19v3" />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              aria-label={webEnabled ? "Web on" : "Web"}
+              title={webEnabled ? "Web answers on" : "Web answers off"}
+              onClick={() => {
+                toggleWebMode();
+              }}
+              className={
+                "inline-flex h-9 w-9 items-center justify-center rounded-md border transition-colors " +
+                (webEnabled
+                  ? "border-council-blue bg-council-blue/20 text-white"
+                  : "border-council-border text-council-muted hover:text-council-text")
+              }
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 21c4.97 0 9-4.03 9-9s-4.03-9-9-9-9 4.03-9 9 4.03 9 9 9z" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M3.6 9h16.8" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M3.6 15h16.8" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 3c2.5 2.7 3.8 6 3.8 9S14.5 18.3 12 21c-2.5-2.7-3.8-6-3.8-9S9.5 5.7 12 3z" />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              aria-label={cameraOn ? "Camera on" : "Camera"}
+              title={cameraOn ? "Camera on" : "Camera off"}
+              onClick={toggleCameraOn}
+              className={
+                "inline-flex h-9 w-9 items-center justify-center rounded-md border transition-colors " +
+                (cameraOn
+                  ? "border-council-blue bg-council-blue/20 text-white"
+                  : "border-council-border text-council-muted hover:text-council-text")
+              }
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4 7h4l2-2h4l2 2h2a2 2 0 012 2v8a2 2 0 01-2 2H4a2 2 0 01-2-2V9a2 2 0 012-2z" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 17a3 3 0 100-6 3 3 0 000 6z" />
+              </svg>
+            </button>
+
+            {mediaMode === "off" ? (
+              <button
+                type="button"
+                aria-label="Attach"
+                title="Attach an image"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-council-border text-council-muted hover:text-council-text transition-colors"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4" aria-hidden="true">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M21 12.5l-8.5 8.5a5 5 0 01-7.07-7.07l9.19-9.19a3.5 3.5 0 114.95 4.95L9.5 18.72a2 2 0 11-2.83-2.83L15 7.56" />
+                </svg>
+              </button>
+            ) : null}
+          </div>
+
           <textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
@@ -970,18 +975,41 @@ export function BottomBar() {
             }}
             placeholder={placeholder}
             rows={1}
-            className="flex-1 resize-none rounded-lg border border-council-border bg-black/30 px-4 py-3 text-sm"
+            className="flex-1 resize-none rounded-lg border border-council-border bg-black/30 px-3 py-2 text-sm"
           />
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label="Export"
+              title="Export session"
+              onClick={() => {
+                exportActiveSession();
+              }}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-council-border text-council-muted hover:text-council-text transition-colors"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 3v10" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M8 9l4 4 4-4" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4 17v3h16v-3" />
+              </svg>
+            </button>
+
           <button
             type="submit"
-            className="rounded-lg bg-council-blue px-4 py-3 text-sm font-semibold text-white"
-            disabled={imageMode && imageGenerating}
+            className="rounded-lg bg-council-blue px-4 py-2 text-sm font-semibold text-white"
+            disabled={(mediaMode === "image" && imageGenerating) || (mediaMode === "video" && videoGenerating)}
           >
-            {imageMode ? (imageGenerating ? "Generating…" : "Generate") : "Send"}
+            {mediaMode === "image"
+              ? (imageGenerating ? "Generating…" : "Generate")
+              : mediaMode === "video"
+                ? (videoGenerating ? "Generating…" : "Generate")
+                : "Send"}
           </button>
+                  </div>
         </form>
 
-        {imageDataUrl ? (
+        {mediaMode === "off" && imageDataUrl ? (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-council-border bg-black/20 px-3 py-2">
             <div className="flex items-center gap-3">
               <img
@@ -1002,39 +1030,45 @@ export function BottomBar() {
         ) : null}
 
         {cameraOn ? (
-          <div className="flex flex-col gap-2 rounded-lg border border-council-border bg-black/20 px-3 py-2">
-            <div className="flex items-center justify-between gap-3">
-              <div className="text-xs text-council-muted">
-                Live camera: {cameraStatus === "watching" ? "Watching for motion" : cameraStatus === "analyzing" ? "Motion detected — analyzing snapshot" : cameraStatus}
-              </div>
-              <div className="text-[11px] font-mono text-council-muted">Model: {VISION_MODEL_TAG}</div>
-            </div>
+          <details
+            className="rounded-lg border border-council-border bg-black/20 px-3 py-2"
+            open={cameraStatus === "analyzing" || cameraStatus === "error"}
+          >
+            <summary className="cursor-pointer select-none text-xs text-council-muted">
+              Live camera: {cameraStatus === "watching" ? "Watching for motion" : cameraStatus === "analyzing" ? "Motion detected — analyzing" : cameraStatus}
+            </summary>
 
-            <div className="flex items-start gap-3">
-              <video
-                ref={videoRef}
-                className="h-24 w-40 rounded-md border border-council-border bg-black object-cover"
-                muted
-                playsInline
-              />
+            <div className="mt-2 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="text-[11px] font-mono text-council-muted">Model: {VISION_MODEL_TAG}</div>
+              </div>
 
-              <div className="flex-1 whitespace-pre-wrap rounded-md border border-council-border bg-black/25 p-2 font-mono text-[12px] leading-relaxed">
-                {cameraError ? (
-                  <span className="text-council-red">{cameraError}</span>
-                ) : cameraText.trim().length ? (
-                  cameraText
-                ) : (
-                  <span className="text-council-muted">
-                    {cameraStatus === "watching"
-                      ? "No motion detected yet."
-                      : cameraStatus === "analyzing"
-                        ? "Generating vision summary from a snapshot, then sending to council (decision appears in chat)…"
-                        : ""}
-                  </span>
-                )}
+              <div className="flex items-start gap-3">
+                <video
+                  ref={videoRef}
+                  className="h-20 w-36 rounded-md border border-council-border bg-black object-cover"
+                  muted
+                  playsInline
+                />
+
+                <div className="flex-1 whitespace-pre-wrap rounded-md border border-council-border bg-black/25 p-2 font-mono text-[12px] leading-relaxed">
+                  {cameraError ? (
+                    <span className="text-council-red">{cameraError}</span>
+                  ) : cameraText.trim().length ? (
+                    cameraText
+                  ) : (
+                    <span className="text-council-muted">
+                      {cameraStatus === "watching"
+                        ? "No motion detected yet."
+                        : cameraStatus === "analyzing"
+                          ? "Generating vision summary from a snapshot, then sending to council (decision appears in chat)…"
+                          : ""}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
+          </details>
         ) : null}
       </div>
     </div>

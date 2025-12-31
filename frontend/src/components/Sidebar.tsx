@@ -36,6 +36,12 @@ export function Sidebar() {
     void indexRagDirectory();
   }, [rag.enabled, rag.directoryPath, indexRagDirectory]);
 
+  useEffect(() => {
+    if (rag.enabled) return;
+    setRagExpanded(false);
+    setRagFilesExpanded(false);
+  }, [rag.enabled]);
+
   const [collapsed, setCollapsed] = useState(false);
   const [ragExpanded, setRagExpanded] = useState(false);
   const [ragFilesExpanded, setRagFilesExpanded] = useState(false);
@@ -100,181 +106,79 @@ export function Sidebar() {
         {!collapsed && (
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
             <section className="rounded-lg border border-council-border bg-black/20 p-3">
-                <div className="mb-2 flex items-center justify-between">
+              <div className="mb-2 flex items-center justify-between">
                 <div className="text-xs font-semibold uppercase tracking-widest text-council-muted">Sessions</div>
-                <button
-                  className="rounded-md bg-council-blue px-2 py-1 text-xs font-semibold text-white"
-                  onClick={createSession}
-                >
-                  + Chat
-                </button>
-              </div>
-
-              {/* Search + filter */}
-              <div className="mb-3 flex items-center gap-2">
-                <label htmlFor="session-search" className="sr-only">Search sessions</label>
-                <input
-                  id="session-search"
-                  value={sessionQuery}
-                  onChange={(e) => setSessionQuery(e.target.value)}
-                  placeholder="Search sessions"
-                  className="flex-1 rounded-md border border-council-border bg-black/10 px-2 py-2 text-sm text-council-muted placeholder:text-council-muted focus:outline-none focus:ring-2 focus:ring-council-blue"
-                />
-                {sessionQuery ? (
+                <div className="flex items-center gap-2">
                   <button
-                    aria-label="Clear session search"
-                    onClick={() => setSessionQuery("")}
-                    className="rounded-md px-2 py-1 text-xs text-council-muted hover:text-council-text"
+                    className="rounded-md bg-council-blue px-2 py-1 text-xs font-semibold text-white"
+                    onClick={createSession}
+                    type="button"
                   >
-                    Clear
+                    + Chat
                   </button>
-                ) : null}
+                </div>
               </div>
 
-              <div className="flex flex-col gap-2">
-                {displaySessions.length === 0 ? (
-                  <div className="rounded-md border border-council-border bg-black/20 px-3 py-2 text-xs text-council-muted">No sessions match your search.</div>
-                ) : (
-                  displaySessions.map((s) => {
-                    const active = s.id === activeSessionId;
-                    const isMath = /math/i.test(s.title || "");
-                    const formatted = new Date(s.createdAtIso).toLocaleString([], {
-                      year: "numeric",
-                      month: "short",
-                      day: "2-digit",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    });
+              <div className="mb-3">
+                <label className="mb-2 block text-xs text-council-muted">Model</label>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={selectedModelId}
+                    onChange={(e) => setSelectedModelId(e.target.value)}
+                    className="w-full rounded-md border border-council-border bg-black/30 px-2 py-2 text-sm"
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))}
+                  </select>
 
-                    return (
-                      <button
-                        key={s.id}
-                        onClick={() => setActiveSessionId(s.id)}
-                        aria-current={active ? "true" : undefined}
-                        title={s.title}
-                        className={
-                          "flex items-start justify-between rounded-md px-3 py-2 text-left text-sm transition-colors duration-150 " +
-                          (active
-                            ? "bg-white/10 text-council-text"
-                            : "text-council-muted hover:bg-white/5 hover:text-council-text")
-                        }
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium truncate">{s.title}</div>
-                          <div className="text-xs text-council-muted mt-0.5">{formatted}</div>
-                        </div>
-
-                        <div className="ml-3 shrink-0 flex flex-col items-end">
-                          <button
-                            type="button"
-                            aria-label={s.starred ? "Unstar session" : "Star session"}
-                            title={s.starred ? "Unstar" : "Star"}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              toggleSessionStar(s.id);
-                            }}
-                            className={
-                              "mb-1 inline-flex items-center justify-center rounded-md border px-2 py-1 text-xs transition-colors " +
-                              (s.starred
-                                ? "border-council-blue/40 bg-council-blue/10 text-council-blue"
-                                : "border-council-border bg-black/10 text-council-muted hover:text-council-text")
-                            }
-                          >
-                            <svg
-                              className="h-4 w-4"
-                              viewBox="0 0 24 24"
-                              fill={s.starred ? "currentColor" : "none"}
-                              stroke="currentColor"
-                              strokeWidth="2"
-                              aria-hidden="true"
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M11.48 3.499a.9.9 0 011.04 0l2.647 1.922a.9.9 0 00.529.17h3.271a.9.9 0 01.529 1.63l-2.647 1.922a.9.9 0 00-.327 1.007l1.01 3.11a.9.9 0 01-1.386 1.007l-2.647-1.922a.9.9 0 00-1.058 0l-2.647 1.922a.9.9 0 01-1.386-1.007l1.01-3.11a.9.9 0 00-.327-1.007L4.504 7.221a.9.9 0 01.529-1.63h3.271a.9.9 0 00.529-.17L11.48 3.5z"
-                              />
-                            </svg>
-                          </button>
-                          <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${isMath ? "bg-rose-600 text-white" : "bg-council-blue text-white"}`}>
-                            {isMath ? "MATH" : "COUNCIL"}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })
-                )}
-
-                {/* Show more / Show less */}
-                {filteredSessions.length > sessionLimit ? (
-                  <div className="mt-2 text-center">
+                  <div className="flex items-center gap-2 rounded-md border border-council-border bg-black/20 px-2 py-1">
+                    <span className="text-xs font-semibold uppercase tracking-widest text-council-muted">RAG</span>
                     <button
-                      onClick={() => setShowAllSessions((v) => !v)}
-                      className="rounded-md px-3 py-2 text-sm text-council-muted hover:text-council-text"
+                      onClick={toggleRag}
+                      className={
+                        "h-6 w-11 rounded-full border border-council-border p-0.5 transition " +
+                        (rag.enabled ? "bg-council-blue" : "bg-black/30")
+                      }
+                      aria-label="Toggle RAG"
+                      title={rag.enabled ? "RAG on" : "RAG off"}
+                      type="button"
                     >
-                      {showAllSessions ? `Show fewer` : `Show more (${filteredSessions.length - sessionLimit} more)`}
+                      <span
+                        className={
+                          "block h-5 w-5 rounded-full bg-white transition " +
+                          (rag.enabled ? "translate-x-5" : "translate-x-0")
+                        }
+                      />
                     </button>
                   </div>
-                ) : null}
-              </div>
-            </section>
-
-            <section className="rounded-lg border border-council-border bg-black/20 p-3">
-              <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
-                Models on Port
-              </div>
-              <label className="mb-2 block text-xs text-council-muted">Model selector</label>
-              <select
-                value={selectedModelId}
-                onChange={(e) => setSelectedModelId(e.target.value)}
-                className="w-full rounded-md border border-council-border bg-black/30 px-2 py-2 text-sm"
-              >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </section>
-
-            <section className="rounded-lg border border-council-border bg-black/20 p-3">
-              <div className="mb-3 flex items-center justify-between">
-                <div className="text-xs font-semibold uppercase tracking-widest text-council-muted">
-                  RAG
                 </div>
+
                 <button
-                  onClick={toggleRag}
+                  type="button"
+                  onClick={() => setRagExpanded((v) => !v)}
+                  disabled={!rag.enabled}
                   className={
-                    "h-6 w-11 rounded-full border border-council-border p-0.5 transition " +
-                    (rag.enabled ? "bg-council-blue" : "bg-black/30")
+                    "mt-2 flex w-full items-center justify-between rounded-md border border-council-border bg-black/20 px-2 py-2 text-left text-sm " +
+                    (!rag.enabled
+                      ? "text-council-muted opacity-50 cursor-not-allowed"
+                      : ragExpanded
+                        ? "text-council-text"
+                        : "text-council-muted hover:text-council-text")
                   }
-                  aria-label="Toggle RAG"
+                  aria-expanded={ragExpanded}
+                  title={!rag.enabled ? "Enable RAG to index" : ragExpanded ? "Hide RAG indexing" : "Show RAG indexing"}
                 >
-                  <span
-                    className={
-                      "block h-5 w-5 rounded-full bg-white transition " +
-                      (rag.enabled ? "translate-x-5" : "translate-x-0")
-                    }
-                  />
+                  <span className="text-xs font-semibold uppercase tracking-widest">RAG indexing</span>
+                  <span className="font-mono text-[11px]">{ragExpanded ? "-" : "+"}</span>
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setRagExpanded((v) => !v)}
-                className={
-                  "mt-1 flex w-full items-center justify-between rounded-md border border-council-border bg-black/20 px-2 py-2 text-left text-sm " +
-                  (ragExpanded ? "text-council-text" : "text-council-muted hover:text-council-text")
-                }
-                aria-expanded={ragExpanded}
-              >
-                <span className="text-xs font-semibold uppercase tracking-widest">Settings</span>
-                <span className="font-mono text-[11px]">{ragExpanded ? "-" : "+"}</span>
-              </button>
-
               {ragExpanded ? (
-                <div className="mt-3">
-                  <label className="mb-1 block text-xs text-council-muted">Enter directory path for RAG</label>
+                <div className="mb-3">
+                  <label className="mb-1 block text-xs text-council-muted">RAG indexing</label>
                   <div className="flex gap-2">
                     <input
                       value={rag.directoryPath}
@@ -289,6 +193,7 @@ export function Sidebar() {
                         void indexRagDirectory();
                       }}
                       disabled={rag.indexing}
+                      type="button"
                     >
                       {rag.indexing ? "Indexing…" : "Add"}
                     </button>
@@ -336,6 +241,114 @@ export function Sidebar() {
                   ) : null}
                 </div>
               ) : null}
+
+              {/* Search + filter */}
+              <div className="mb-3 flex items-center gap-2">
+                <input
+                  aria-label="Search sessions"
+                  value={sessionQuery}
+                  onChange={(e) => setSessionQuery(e.target.value)}
+                  placeholder="Search sessions"
+                  className="flex-1 rounded-md border border-council-border bg-black/10 px-2 py-2 text-sm text-council-muted placeholder:text-council-muted focus:outline-none focus:ring-2 focus:ring-council-blue"
+                />
+                {sessionQuery ? (
+                  <button
+                    aria-label="Clear session search"
+                    onClick={() => setSessionQuery("")}
+                    className="rounded-md px-2 py-1 text-xs text-council-muted hover:text-council-text"
+                  >
+                    Clear
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                {displaySessions.length === 0 ? (
+                  <div className="rounded-md border border-council-border bg-black/20 px-3 py-2 text-xs text-council-muted">No sessions match your search.</div>
+                ) : (
+                  displaySessions.map((s) => {
+                    const active = s.id === activeSessionId;
+                    const isMath = /math/i.test(s.title || "");
+                    const isVision = /vision\s*pipeline/i.test(s.title || "");
+                    const formatted = new Date(s.createdAtIso).toLocaleString([], {
+                      year: "numeric",
+                      month: "short",
+                      day: "2-digit",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    });
+
+                    return (
+                      <button
+                        key={s.id}
+                        onClick={() => setActiveSessionId(s.id)}
+                        aria-current={active ? "true" : undefined}
+                        title={s.title}
+                        className={
+                          "flex items-start justify-between rounded-md border px-3 py-2 text-left text-sm transition-colors duration-150 " +
+                          (active
+                            ? "border-council-blue/40 bg-white/10 text-council-text"
+                            : "border-transparent text-council-muted hover:bg-white/5 hover:text-council-text")
+                        }
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium truncate">{s.title}</div>
+                          <div className="text-xs text-council-muted mt-0.5">{formatted}</div>
+                        </div>
+
+                        <div className="ml-3 shrink-0 flex flex-col items-end">
+                          <button
+                            type="button"
+                            aria-label={s.starred ? "Unstar session" : "Star session"}
+                            title={s.starred ? "Unstar" : "Star"}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              toggleSessionStar(s.id);
+                            }}
+                            className={
+                              "mb-1 inline-flex items-center justify-center rounded-md border px-2 py-1 text-xs transition-colors " +
+                              (s.starred
+                                ? "border-council-blue/40 bg-council-blue/10 text-council-blue"
+                                : "border-council-border bg-black/10 text-council-muted hover:text-council-text")
+                            }
+                          >
+                            <svg
+                              className="h-4 w-4"
+                              viewBox="0 0 24 24"
+                              fill={s.starred ? "currentColor" : "none"}
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              aria-hidden="true"
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                d="M11.48 3.499a.9.9 0 011.04 0l2.647 1.922a.9.9 0 00.529.17h3.271a.9.9 0 01.529 1.63l-2.647 1.922a.9.9 0 00-.327 1.007l1.01 3.11a.9.9 0 01-1.386 1.007l-2.647-1.922a.9.9 0 00-1.058 0l-2.647 1.922a.9.9 0 01-1.386-1.007l1.01-3.11a.9.9 0 00-.327-1.007L4.504 7.221a.9.9 0 01.529-1.63h3.271a.9.9 0 00.529-.17L11.48 3.5z"
+                              />
+                            </svg>
+                          </button>
+                          <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${isMath ? "bg-rose-600 text-white" : "bg-council-blue text-white"}`}>
+                            {isVision ? "VISION" : isMath ? "MATH" : "COUNCIL"}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+
+                {/* Show more / Show less */}
+                {filteredSessions.length > sessionLimit ? (
+                  <div className="mt-2 text-center">
+                    <button
+                      onClick={() => setShowAllSessions((v) => !v)}
+                      className="rounded-md px-3 py-2 text-sm text-council-muted hover:text-council-text"
+                    >
+                      {showAllSessions ? `Show fewer` : `Show more (${filteredSessions.length - sessionLimit} more)`}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
             </section>
           </div>
         )}

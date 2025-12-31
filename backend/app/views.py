@@ -1844,7 +1844,9 @@ def _build_final_prompt(
         "You are the final editor of the Pakna Council.\n"
         "Use the selected best answer and improvements to produce the single best final answer.\n"
         "Use the conversation so far as context and keep the answer consistent with it.\n"
-        "Output ONLY the final answer text (no headings).\n\n"
+        "Output ONLY the final answer text (no headings).\n"
+        "Do NOT include any of the following in your output: 'CONVERSATION_SO_FAR', 'USER_PROMPT', 'LATEST_USER_MESSAGE', 'User:', 'Council:'.\n"
+        "Do NOT restate the conversation; answer the user directly.\n\n"
         + (history_block + "\n" if history_block else "")
         + f"USER_PROMPT:\n{user_prompt}\n\n"
         + f"SELECTED_BEST_MODEL: {best_model}\n\n"
@@ -2528,13 +2530,14 @@ def council_stream(request):
             )
         elif len(ok_answers) < 2:
             best = ok_answers[0]
+            best_model = best.get("model")
             final = {
                 "ok": True,
-                "model": best.get("model"),
+                "model": best_model,
                 "text": best.get("text") or "",
                 "reason": "Only one model response available",
             }
-            yield _sse("start", {"model": "council_final", "stage": "final"})
+            yield _sse("start", {"model": "council_final", "stage": "final", "bestModel": best_model})
             yield _sse("token", {"model": "council_final", "stage": "final", "token": final.get("text") or ""})
             auto = _maybe_create_auto_image_stream(final.get("text") or "")
 
@@ -2705,6 +2708,17 @@ def council_stream(request):
                             continue
                         full_final += chunk
                         yield _sse("token", {"model": "council_final", "stage": "final", "token": chunk})
+
+                    # Guardrail: if the final model echoes the prompt/history, fall back to the selected best answer.
+                    lowered = (full_final or "").lower().strip()
+                    if (
+                        "conversation_so_far" in lowered
+                        or "user_prompt" in lowered
+                        or lowered.startswith("user:")
+                        or lowered.startswith("council:")
+                    ):
+                        best_answer = next((a for a in ok_answers if a.get("model") == best_model), ok_answers[0])
+                        full_final = (best_answer.get("text") or "").strip()
 
                     final = {
                         "ok": True,

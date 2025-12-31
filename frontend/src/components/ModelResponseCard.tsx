@@ -31,9 +31,10 @@ type Props = {
   message: ChatMessage | undefined;
   onToggleWrong: () => void;
   onToggleCorrect: () => void;
+  isElected?: boolean;
 };
 
-export function ModelResponseCard({ model, message, onToggleWrong, onToggleCorrect }: Props) {
+export function ModelResponseCard({ model, message, onToggleWrong, onToggleCorrect, isElected }: Props) {
   const ttft = calcTtft(model);
   const elapsed = calcElapsed(model);
   const tps = calcTps(model);
@@ -46,6 +47,7 @@ export function ModelResponseCard({ model, message, onToggleWrong, onToggleCorre
     <article
       className={
         "relative flex min-h-[220px] flex-col gap-3 rounded-xl border p-3 " +
+        (isElected ? "border-council-blue/60 ring-1 ring-council-blue/30 " : "") +
         model.colorClass
       }
     >
@@ -62,6 +64,11 @@ export function ModelResponseCard({ model, message, onToggleWrong, onToggleCorre
           <div className="flex items-center gap-2">
             <StatusDot status={model.status} />
             <div className="text-sm font-semibold">{model.name}</div>
+            {isElected ? (
+              <span className="ml-1 inline-flex items-center rounded-full border border-council-blue/40 bg-council-blue/10 px-2 py-0.5 text-[11px] font-semibold text-council-blue">
+                ELECTED
+              </span>
+            ) : null}
           </div>
           <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-council-muted">
             <span>Response: {fmtMs(elapsed)}</span>

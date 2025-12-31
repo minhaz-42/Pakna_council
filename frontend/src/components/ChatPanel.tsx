@@ -7,8 +7,13 @@ import { VerificationBadge } from "./VerificationBadge";
 import { VisionMode } from "./VisionMode";
 
 export function ChatPanel() {
-  const { activeSessionId, messages, models, markVerdict, councilType } = useCouncilStore();
+  const { activeSessionId, messages, models, markVerdict, councilType, sessions } = useCouncilStore();
   const { videoProgressText, videoGenerating } = useImageStore();
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) || null,
+    [sessions, activeSessionId]
+  );
 
   const sessionMessages = useMemo(
     () =>
@@ -49,6 +54,27 @@ export function ChatPanel() {
     return result;
   }, [sessionMessages]);
 
+  const electedModelIdForRound = useCallback(
+    (round: { modelById: Map<string, typeof sessionMessages[number]> }) => {
+      const candidates = [
+        round.modelById.get("council_final"),
+        round.modelById.get("math_council_final"),
+      ].filter(Boolean);
+
+      const finalWithBest = candidates.find((m) => m?.bestModelId || m?.bestModelTag) ?? candidates[0];
+      if (!finalWithBest) return undefined;
+
+      if (finalWithBest.bestModelId) return finalWithBest.bestModelId;
+
+      const bestTag = (finalWithBest.bestModelTag ?? "").trim();
+      if (!bestTag) return undefined;
+
+      const match = models.find((m) => (m.ollamaModel ?? "").trim() === bestTag);
+      return match?.id;
+    },
+    [models]
+  );
+
   // Collect IDs of model messages that are rendered inside rounds so we can
   // also render any standalone `video_gen` messages that don't have a user
   // prompt (video generation flow intentionally omits a `user` message).
@@ -67,6 +93,11 @@ export function ChatPanel() {
       <header className="flex items-center justify-between border-b border-council-border px-5 py-4">
         <div>
           <div className="text-lg font-semibold">Pakna Council</div>
+          {activeSession?.title ? (
+            <div className="mt-0.5 text-xs text-council-muted truncate max-w-[60vw]">
+              Session: <span className="text-council-text font-semibold">{activeSession.title}</span>
+            </div>
+          ) : null}
           <div className="text-sm text-council-muted">
             {models.filter((m) => m.status === "processing").length
               ? "Generating…"
@@ -78,8 +109,12 @@ export function ChatPanel() {
           <VerificationBadge />
           <VisionMode />
           {/* Video generation integrated into BottomBar (Image/Video Gen toggles) */}
-          <span className="rounded-full border border-council-border px-3 py-1 text-xs text-council-muted">
-            {models.filter((m) => m.status === "processing").length ? "GENERATING" : "IDLE"}
+          <span className="rounded-full border border-council-border px-3 py-1 font-mono text-[11px] text-council-muted">
+            <span className="text-council-muted">Server:</span> 8900–8010
+            <span className="mx-2 text-council-border">•</span>
+            <span className="text-council-amber">Check:</span> All models &lt;{new Date().toLocaleTimeString()}&gt;
+            <span className="mx-2 text-council-border">•</span>
+            <span>{models.filter((m) => m.status === "processing").length ? "Processing" : "Ready"}</span>
           </span>
         </div>
       </header>
@@ -114,30 +149,34 @@ export function ChatPanel() {
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-                  {models.map((m) => {
-                    const msg = round.modelById.get(m.id);
-                    return (
-                      <ModelResponseCard
-                        key={`${round.user.id}-${m.id}`}
-                        model={m}
-                        message={msg}
-                        onToggleCorrect={() =>
-                          msg &&
-                          markVerdict(
-                            msg.id,
-                            msg.verdict === "correct" ? "unmarked" : "correct"
-                          )
-                        }
-                        onToggleWrong={() =>
-                          msg &&
-                          markVerdict(
-                            msg.id,
-                            msg.verdict === "wrong" ? "unmarked" : "wrong"
-                          )
-                        }
-                      />
-                    );
-                  })}
+                  {(() => {
+                    const electedId = electedModelIdForRound(round);
+                    return models.map((m) => {
+                      const msg = round.modelById.get(m.id);
+                      return (
+                        <ModelResponseCard
+                          key={`${round.user.id}-${m.id}`}
+                          model={m}
+                          message={msg}
+                          isElected={Boolean(electedId && m.id === electedId)}
+                          onToggleCorrect={() =>
+                            msg &&
+                            markVerdict(
+                              msg.id,
+                              msg.verdict === "correct" ? "unmarked" : "correct"
+                            )
+                          }
+                          onToggleWrong={() =>
+                            msg &&
+                            markVerdict(
+                              msg.id,
+                              msg.verdict === "wrong" ? "unmarked" : "wrong"
+                            )
+                          }
+                        />
+                      );
+                    });
+                  })()}
                 </div>
 
                 {(() => {
@@ -148,11 +187,31 @@ export function ChatPanel() {
                   if (finals.length === 0) return null;
                   return finals.map((finalMsg) => (
                     <div key={finalMsg!.id} className="rounded-xl border border-council-border bg-black/20 p-4">
-                      <div className="mb-2 text-xs font-semibold uppercase tracking-widest text-council-muted">
-                        Final Answer
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold uppercase tracking-widest text-council-muted">
+                          Final Answer
+                        </div>
+                        {finalMsg?.bestModelName || finalMsg?.bestModelTag ? (
+                          <div className="inline-flex items-center rounded-full border border-council-blue/40 bg-council-blue/10 px-2 py-0.5 text-[11px] font-semibold text-council-blue">
+                            Elected: {finalMsg.bestModelName ?? finalMsg.bestModelTag}
+                          </div>
+                        ) : finalMsg?.synthModelTag ? (
+                          <div className="inline-flex items-center rounded-full border border-council-border bg-black/20 px-2 py-0.5 text-[11px] font-semibold text-council-muted">
+                            Synth: {finalMsg.synthModelTag}
+                          </div>
+                        ) : null}
                       </div>
                       <div className="whitespace-pre-wrap text-sm leading-relaxed">
-                        {finalMsg!.text}
+                        {(() => {
+                          const electedId =
+                            finalMsg?.bestModelId ||
+                            (finalMsg?.bestModelTag
+                              ? models.find((m) => (m.ollamaModel ?? "").trim() === String(finalMsg.bestModelTag).trim())?.id
+                              : undefined);
+                          const electedMsg = electedId ? round.modelById.get(electedId) : undefined;
+                          const electedText = electedMsg?.text?.trim();
+                          return electedText?.length ? electedMsg!.text : finalMsg!.text;
+                        })()}
                       </div>
                     </div>
                   ));

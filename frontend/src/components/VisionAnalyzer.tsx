@@ -639,6 +639,77 @@ export function VisionAnalyzer() {
             </div>
           </div>
 
+          {(() => {
+            const detector = state.analysis?.meta?.detector;
+            const votes = detector?.votes?.per_model;
+            if (!detector || detector.mode !== "council" || !votes) return null;
+
+            const entries = Object.entries(votes)
+              .map(([k, v]) => [String(k), Number(v) || 0] as const)
+              .sort((a, b) => b[1] - a[1]);
+            const winner = detector?.votes?.winner ? String(detector.votes.winner) : null;
+
+            return (
+              <div>
+                <div className="flex items-center justify-between gap-3 mb-2">
+                  <p className="text-sm text-council-muted">Council Summary</p>
+                  {winner ? (
+                    <span className="px-2 py-1 rounded-full border border-council-blue bg-council-blue/10 text-council-blue text-xs font-semibold">
+                      Winner: {winner}
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="rounded-lg border border-council-border bg-council-panel/30 p-4">
+                  <div className="flex flex-wrap gap-x-6 gap-y-2 text-xs text-council-muted">
+                    <div>
+                      <span>Fusion:</span> <span className="text-council-text font-semibold">{String(detector.fusion || "n/a")}</span>
+                    </div>
+                    <div>
+                      <span>IoU:</span> <span className="text-council-text font-semibold">{String(detector.iou_threshold ?? "n/a")}</span>
+                    </div>
+                    {typeof detector?.votes?.total_fused_detections === "number" ? (
+                      <div>
+                        <span>Fused detections:</span>{" "}
+                        <span className="text-council-text font-semibold">{String(detector.votes.total_fused_detections)}</span>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="mt-3 space-y-2">
+                    {entries.map(([modelName, count]) => {
+                      const isWinner = winner && modelName === winner;
+                      return (
+                        <div
+                          key={modelName}
+                          className={
+                            "flex items-center justify-between gap-3 rounded-md border px-3 py-2 " +
+                            (isWinner
+                              ? "border-council-blue bg-council-blue/10"
+                              : "border-council-border bg-council-panel/30")
+                          }
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-council-text truncate">{modelName}</p>
+                            {isWinner ? (
+                              <p className="text-xs text-council-blue font-semibold">Highest vote</p>
+                            ) : (
+                              <p className="text-xs text-council-muted">&nbsp;</p>
+                            )}
+                          </div>
+                          <div className="text-right">
+                            <p className="text-sm font-semibold tabular-nums text-council-text">{count}</p>
+                            <p className="text-xs text-council-muted">votes</p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {state.analysis.objects && state.analysis.objects.length > 0 && (
             <div>
               <p className="text-sm text-council-muted mb-2">Detected Objects</p>

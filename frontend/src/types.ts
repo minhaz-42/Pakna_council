@@ -31,6 +31,12 @@ export type ChatMessage = {
   councilType?: CouncilType;
   role: ChatRole;
   modelId?: string;
+  // Council final metadata (best model selected / elected)
+  bestModelId?: string;
+  bestModelTag?: string;
+  bestModelName?: string;
+  // Math council may expose the synthesis model tag separately.
+  synthModelTag?: string;
   createdAtIso: string;
   text: string;
   verdict?: Verdict;

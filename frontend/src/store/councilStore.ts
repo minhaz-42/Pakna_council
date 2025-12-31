@@ -414,6 +414,13 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
         const sid = (sessionId || get().activeSessionId || "").trim();
         if (!isUuidLike(sid)) return;
         const ct = get().councilType;
+        const knownModels = get().models;
+        const modelIdFromTag = (tag: string): { id?: string; name?: string } => {
+          const t = (tag || "").trim();
+          if (!t) return {};
+          const found = knownModels.find((m) => (m.ollamaModel ?? "").trim() === t);
+          return found ? { id: found.id, name: found.name } : {};
+        };
         try {
           const res = await fetch(`/api/db/sessions/${encodeURIComponent(sid)}/messages/?councilType=${encodeURIComponent(ct)}`, { headers: get().authToken ? { Authorization: `Bearer ${get().authToken}` } : {} });
           const payload = await res.json().catch(() => null);
@@ -424,13 +431,33 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
               const dbId = typeof m?.id === "string" ? m.id : "";
               const createdAtIso = typeof m?.createdAtIso === "string" ? m.createdAtIso : nowIso();
               const councilType = typeof m?.councilType === "string" ? m.councilType : ct;
+              const metrics = m?.metrics && typeof m.metrics === "object" ? m.metrics : {};
+
+              const rawModelId = typeof m?.modelId === "string" && m.modelId ? m.modelId : "";
+              const rawModelTag = typeof m?.modelTag === "string" && m.modelTag ? m.modelTag : "";
+              const tagOrId = (rawModelTag || rawModelId).trim();
+              const mapped = modelIdFromTag(tagOrId);
+
+              const bestModelTag = typeof metrics?.bestModel === "string" ? String(metrics.bestModel) : "";
+              const bestMapped = modelIdFromTag(bestModelTag);
+              const synthModelTag = typeof metrics?.synthModel === "string" ? String(metrics.synthModel) : "";
+
               return {
                 id: dbId ? `db-${dbId}` : uid("m"),
                 dbId: dbId || undefined,
                 sessionId: sid,
                 councilType,
                 role: m?.role === "user" ? "user" : "model",
-                modelId: typeof m?.modelId === "string" && m.modelId ? m.modelId : undefined,
+                // Backend may store modelId as the Ollama tag; map to our internal model ids when possible.
+                modelId: mapped.id ?? (rawModelId ? rawModelId : undefined),
+                ...(bestModelTag
+                  ? {
+                      bestModelTag,
+                      bestModelId: bestMapped.id,
+                      bestModelName: bestMapped.name ?? bestModelTag,
+                    }
+                  : {}),
+                ...(synthModelTag ? { synthModelTag } : {}),
                 createdAtIso,
                 text: typeof m?.text === "string" ? m.text : "",
                 verdict: typeof m?.verdict === "string" ? (m.verdict as any) : undefined,
@@ -1750,9 +1777,30 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
             try {
               const data = JSON.parse((evt as MessageEvent).data);
               if (data?.model === finalModelId && data?.stage === "final") {
+                const bestModelTag: string = typeof data?.bestModel === "string" ? data.bestModel : "";
+                const synthModelTag: string = typeof data?.synthModel === "string" ? data.synthModel : "";
+
+                const bestModelId = bestModelTag ? modelIdByTag.get(bestModelTag) : undefined;
+                const bestModelName = bestModelId
+                  ? targetModels.find((m) => m.id === bestModelId)?.name ?? bestModelTag
+                  : bestModelTag || undefined;
+
                 useCouncilStore.setState((s) => ({
                   messages: s.messages.map((m) =>
-                    m.id === finalResponseId ? { ...m, text: "" } : m
+                    m.id === finalResponseId
+                      ? {
+                          ...m,
+                          text: "",
+                          ...(bestModelTag
+                            ? {
+                                bestModelTag,
+                                ...(bestModelId ? { bestModelId } : {}),
+                                ...(bestModelName ? { bestModelName } : {}),
+                              }
+                            : {}),
+                          ...(synthModelTag ? { synthModelTag } : {}),
+                        }
+                      : m
                   ),
                 }));
               }
@@ -1827,6 +1875,39 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
 
               if (data?.model === finalModelId && stage === "final") {
                 finalEnded = true;
+
+                // Some backends only include bestModel/synthModel on end.
+                try {
+                  const bestModelTag: string = typeof data?.bestModel === "string" ? String(data.bestModel) : "";
+                  const synthModelTag: string = typeof data?.synthModel === "string" ? String(data.synthModel) : "";
+
+                  if (bestModelTag || synthModelTag) {
+                    const bestModelId = bestModelTag ? modelIdByTag.get(bestModelTag) : undefined;
+                    const bestModelName = bestModelId
+                      ? targetModels.find((m) => m.id === bestModelId)?.name ?? bestModelTag
+                      : bestModelTag || undefined;
+
+                    useCouncilStore.setState((s) => ({
+                      messages: s.messages.map((m) =>
+                        m.id === finalResponseId
+                          ? {
+                              ...m,
+                              ...(bestModelTag
+                                ? {
+                                    bestModelTag,
+                                    ...(bestModelId ? { bestModelId } : {}),
+                                    ...(bestModelName ? { bestModelName } : {}),
+                                  }
+                                : {}),
+                              ...(synthModelTag ? { synthModelTag } : {}),
+                            }
+                          : m
+                      ),
+                    }));
+                  }
+                } catch {
+                  // ignore
+                }
 
                 if (dbMessageId || dbCreatedAtIso) {
                   useCouncilStore.setState((s) => ({
