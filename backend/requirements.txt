@@ -4,6 +4,9 @@ sympy>=1.12
 requests>=2.31.0
 pillow>=10.0.0
 
+# Optional: model weight download helper scripts
+huggingface_hub>=0.20.0
+
 djangorestframework>=3.15.0
 djangorestframework-simplejwt>=5.2.0
 

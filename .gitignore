@@ -25,6 +25,9 @@ backend/staticfiles/
 *.pt
 yolov8*.pt
 
+# Hugging Face / diffusion model snapshots (very large)
+models/hf/
+
 # Node & frontend
 node_modules/
 dist/

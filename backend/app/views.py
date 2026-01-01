@@ -379,6 +379,17 @@ def db_session_messages(request, session_id):
 IMAGE_GEN_BACKEND = os.getenv("PAKNA_IMAGE_GEN_BACKEND", "a1111").strip().lower()  # a1111|disabled
 A1111_BASE_URL = os.getenv("PAKNA_A1111_BASE_URL", "http://127.0.0.1:7860").strip()
 
+# Optional additional image backends (HTTP).
+# These are expected to be OpenAI Images API compatible (POST /v1/images/generations returning b64_json).
+Z_IMAGE_TURBO_BASE_URL = os.getenv("PAKNA_Z_IMAGE_TURBO_URL", "").strip()
+Z_IMAGE_TURBO_API_KEY = os.getenv("PAKNA_Z_IMAGE_TURBO_API_KEY", "").strip()
+OVIS_IMAGE_7B_BASE_URL = os.getenv("PAKNA_OVIS_IMAGE_7B_URL", "").strip()
+OVIS_IMAGE_7B_API_KEY = os.getenv("PAKNA_OVIS_IMAGE_7B_API_KEY", "").strip()
+
+# Image council defaults.
+IMAGE_COUNCIL_SD_MODEL = os.getenv("PAKNA_IMAGE_COUNCIL_SD_MODEL", "stable-diffusion:xl").strip() or "stable-diffusion:xl"
+IMAGE_COUNCIL_JUDGE_MODEL = os.getenv("PAKNA_IMAGE_COUNCIL_JUDGE_MODEL", "").strip()
+
 # Optional: auto-start Automatic1111 when needed.
 # Autostart is enabled when explicitly turned on, OR when a local webui install is discoverable.
 # Users can explicitly disable it with PAKNA_A1111_AUTOSTART=0/false/off.
@@ -599,25 +610,37 @@ def _normalize_image_preset(preset: object) -> str:
     return "fast"
 
 
-def _image_preset_defaults(preset: str) -> dict:
-    # Conservative defaults optimized for SDXL Turbo/Lightning style setups:
-    # low steps, low-ish cfg, Euler sampler, square resolution.
+def _image_preset_defaults(preset: str, model_tag: str | None = None) -> dict:
+    """Default txt2img tuning values.
+
+    These defaults are aimed at producing *clear* SDXL Base results offline via A1111.
+    They are model-aware (SDXL prefers 1024px; SD 1.x prefers 512px).
+    """
+    mt = (model_tag or "").strip().lower()
+    is_xl = ":xl" in mt or mt.endswith("-xl") or "sdxl" in mt
+    base_w = 1024 if is_xl else 512
+    base_h = 1024 if is_xl else 512
+
+    # A1111 sampler names vary by install; this is commonly available and tends to be sharp.
+    sampler = "DPM++ 2M Karras"
+
     if preset == "quality":
         return {
-            "steps": 20,
-            "cfgScale": 4.5,
-            "samplerName": "Euler",
-            "width": 768,
-            "height": 768,
+            "steps": 35 if is_xl else 28,
+            "cfgScale": 6.5 if is_xl else 7.0,
+            "samplerName": sampler,
+            "width": base_w,
+            "height": base_h,
             "timeoutMs": 600_000,
         }
 
+    # fast
     return {
-        "steps": 5,
-        "cfgScale": 1.5,
-        "samplerName": "Euler",
-        "width": 512,
-        "height": 512,
+        "steps": 22 if is_xl else 18,
+        "cfgScale": 5.8 if is_xl else 6.5,
+        "samplerName": sampler,
+        "width": 832 if is_xl else base_w,
+        "height": 832 if is_xl else base_h,
         "timeoutMs": 600_000,
     }
 
@@ -736,6 +759,152 @@ def _http_post_json(url: str, payload: dict, timeout_s: int = 600) -> dict:
         raw = resp.read().decode("utf-8", errors="replace")
         out = json.loads(raw) if raw else {}
         return out if isinstance(out, dict) else {}
+
+
+def _http_post_json_headers(url: str, payload: dict, headers: dict[str, str] | None = None, timeout_s: int = 600) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    h: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
+    if headers:
+        for k, v in headers.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                h[k] = v
+    req = urllib.request.Request(url, data=data, headers=h, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        out = json.loads(raw) if raw else {}
+        return out if isinstance(out, dict) else {}
+
+
+def _normalize_openai_images_endpoint(base_url: str) -> str:
+    u = (base_url or "").strip()
+    if not u:
+        return ""
+    u = u.rstrip("/")
+    low = u.lower()
+    if low.endswith("/v1/images/generations"):
+        return u
+    if low.endswith("/v1"):
+        return f"{u}/images/generations"
+    return f"{u}/v1/images/generations"
+
+
+def _openai_images_generate(
+    *,
+    base_url: str,
+    api_key: str | None,
+    prompt: str,
+    negative_prompt: str | None,
+    width: int | None,
+    height: int | None,
+    num_images: int,
+    seed: int | None,
+    timeout_s: int,
+) -> list[str]:
+    """Return list of data URLs via an OpenAI-compatible Images API."""
+    endpoint = _normalize_openai_images_endpoint(base_url)
+    if not endpoint:
+        raise RuntimeError("Image backend URL not configured")
+
+    w = int(width) if isinstance(width, int) else 1024
+    h = int(height) if isinstance(height, int) else 1024
+    w = max(64, min(2048, w))
+    h = max(64, min(2048, h))
+    size = f"{w}x{h}"
+
+    payload: dict = {
+        "prompt": (prompt or "").strip(),
+        "n": int(max(1, min(4, int(num_images)))),
+        "size": size,
+        "response_format": "b64_json",
+    }
+
+    # Some providers accept extensions; harmless if ignored.
+    if negative_prompt and negative_prompt.strip():
+        payload["negative_prompt"] = negative_prompt.strip()
+    if seed is not None:
+        payload["seed"] = int(seed)
+
+    headers: dict[str, str] = {}
+    if isinstance(api_key, str) and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    out = _http_post_json_headers(endpoint, payload, headers=headers, timeout_s=timeout_s)
+    data = out.get("data")
+    if not isinstance(data, list) or not data:
+        raise RuntimeError("Image backend returned no images")
+
+    results: list[str] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        b64 = item.get("b64_json")
+        if isinstance(b64, str) and b64.strip():
+            results.append(f"data:image/png;base64,{b64.strip()}")
+
+    if not results:
+        raise RuntimeError("Image backend returned an unsupported format (expected b64_json)")
+    return results
+
+
+def _is_image_council_model(model_tag: str) -> bool:
+    t = (model_tag or "").strip().lower()
+    return t == "image-council" or t.startswith("image-council:")
+
+
+def _image_model_uses_a1111(model_tag: str) -> bool:
+    t = (model_tag or "").strip().lower()
+    # Any stable-diffusion:* tag is routed through A1111.
+    return t.startswith("stable-diffusion")
+
+
+def _score_image_with_vision_judge(judge_model: str, prompt: str, image_b64: str, timeout_s: int = 90) -> float | None:
+    """Best-effort 0..10 score using an Ollama vision model; returns None on failure."""
+    if not judge_model or not _is_vision_model(judge_model):
+        return None
+    try:
+        rubric = (
+            "You are scoring how well an image matches a user's prompt. "
+            "Return ONLY a single number from 0 to 10 (decimals allowed).\n\n"
+            f"Prompt: {prompt.strip()}\n\n"
+            "Score:"
+        )
+        resp = _ollama_generate(judge_model, rubric, options={"temperature": 0}, images_b64=[image_b64], timeout_s=timeout_s)
+        txt = (resp.get("response") if isinstance(resp, dict) else "")
+        if not isinstance(txt, str):
+            return None
+        s = txt.strip().split()[0] if txt.strip() else ""
+        val = float(s)
+        return max(0.0, min(10.0, val))
+    except Exception:
+        return None
+
+
+def _pick_default_image_judge_model() -> str | None:
+    # Prefer explicit override.
+    if IMAGE_COUNCIL_JUDGE_MODEL and _is_vision_model(IMAGE_COUNCIL_JUDGE_MODEL):
+        return IMAGE_COUNCIL_JUDGE_MODEL
+
+    # Best-effort auto-detect from installed Ollama tags.
+    try:
+        tags = _ollama_installed_model_tags(timeout_s=1.5)
+    except Exception:
+        return None
+
+    preferred = [
+        "llava:latest",
+        "llava",
+        "bakllava",
+        "moondream",
+        "qwen2-vl:latest",
+        "qwen2-vl",
+    ]
+    for p in preferred:
+        if p in tags and _is_vision_model(p):
+            return p
+    for t in tags:
+        if _is_vision_model(t):
+            return t
+    return None
 
 
 def _a1111_checkpoint_from_ui_model(ui_model: str) -> str | None:
@@ -949,138 +1118,256 @@ def _start_image_generation_thread(
         try:
             emit("start", {"model": model})
 
-            # Fail fast if the backend is down. This is a second line of defense in case
-            # the backend goes down between /start/ and /stream/.
-            hc = _a1111_health_check(timeout_s=2.5)
-            if hc.get("ok") is not True:
-                emit(
-                    "image_error",
-                    {
-                        "model": model,
-                        "error": hc.get("error") or "Image backend unreachable",
-                        "hint": hc.get("hint")
-                        or f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}",
-                        "details": (hc.get("details") or "")[:2000],
-                        **({"autostart": hc.get("autostart")} if isinstance(hc.get("autostart"), dict) else {}),
-                        **(
-                            {"autostartError": hc.get("autostartError")}
-                            if isinstance(hc.get("autostartError"), str) and hc.get("autostartError")
-                            else {}
-                        ),
-                    },
-                )
-                emit(
-                    "end",
-                    {
-                        "model": model,
-                        "ok": False,
-                        "error": hc.get("error") or "Image backend unreachable",
-                    },
-                )
-                return
-
-            if IMAGE_GEN_BACKEND == "disabled":
-                raise RuntimeError("Image generation is disabled on the server")
-            if IMAGE_GEN_BACKEND != "a1111":
-                raise RuntimeError(f"Unsupported image backend: {IMAGE_GEN_BACKEND}")
-
             final_prompt = (prompt or "").strip()
 
-            checkpoint = _a1111_checkpoint_from_ui_model(model)
+            def gen_a1111(ui_model: str, n_imgs: int) -> list[str]:
+                if IMAGE_GEN_BACKEND == "disabled":
+                    raise RuntimeError("Image generation is disabled on the server")
+                if IMAGE_GEN_BACKEND != "a1111":
+                    raise RuntimeError(f"Unsupported image backend: {IMAGE_GEN_BACKEND}")
 
-            # A1111 returns images at end; stream progress by polling /progress.
-            done_flag = {"done": False}
-            result_holder: dict[str, object] = {}
+                # Fail fast if A1111 is down.
+                hc = _a1111_health_check(timeout_s=2.5)
+                if hc.get("ok") is not True:
+                    raise RuntimeError(hc.get("error") or "Image backend unreachable")
 
-            def poll_progress() -> None:
-                time.sleep(0.25)
-                while not done_flag["done"]:
-                    if time.time() > deadline:
-                        break
-                    try:
-                        data = _http_get_json(
-                            f"{A1111_BASE_URL}/sdapi/v1/progress?skip_current_image=true",
-                            timeout_s=10,
-                        )
-                        prog = _extract_image_progress(data)
-                        if prog:
-                            emit("progress", {"model": model, **prog})
-                    except Exception:
-                        pass
-                    time.sleep(0.75)
+                checkpoint = _a1111_checkpoint_from_ui_model(ui_model)
 
-            poller = Thread(target=poll_progress, daemon=True)
-            poller.start()
+                # A1111 returns images at end; stream progress by polling /progress.
+                done_flag = {"done": False}
+                result_holder: dict[str, object] = {}
 
-            try:
-                payload: dict = {
-                    "prompt": final_prompt,
-                    "batch_size": int(num_images),
-                }
-                if negative_prompt and negative_prompt.strip():
-                    payload["negative_prompt"] = negative_prompt.strip()
-                if seed is not None:
-                    payload["seed"] = int(seed)
-                if isinstance(steps, int):
-                    payload["steps"] = int(steps)
-                if isinstance(width, int):
-                    payload["width"] = int(width)
-                if isinstance(height, int):
-                    payload["height"] = int(height)
-                if isinstance(cfg_scale, (int, float)):
-                    payload["cfg_scale"] = float(cfg_scale)
-                if isinstance(sampler_name, str) and sampler_name.strip():
-                    payload["sampler_name"] = sampler_name.strip()
-                if checkpoint:
-                    payload["override_settings"] = {"sd_model_checkpoint": checkpoint}
+                def poll_progress() -> None:
+                    time.sleep(0.25)
+                    while not done_flag["done"]:
+                        if time.time() > deadline:
+                            break
+                        try:
+                            data = _http_get_json(
+                                f"{A1111_BASE_URL}/sdapi/v1/progress?skip_current_image=true",
+                                timeout_s=10,
+                            )
+                            prog = _extract_image_progress(data)
+                            if prog:
+                                emit("progress", {"model": model, **prog})
+                        except Exception:
+                            pass
+                        time.sleep(0.75)
 
-                out = _http_post_json(
-                    f"{A1111_BASE_URL}/sdapi/v1/txt2img",
-                    payload,
-                    timeout_s=max(30, int(timeout_ms / 1000)),
-                )
-                result_holder["out"] = out
-            finally:
-                done_flag["done"] = True
-                poller.join(timeout=0.5)
+                poller = Thread(target=poll_progress, daemon=True)
+                poller.start()
 
-            out = result_holder.get("out")
-            if not isinstance(out, dict):
-                raise RuntimeError("Image backend returned an invalid response")
+                try:
+                    payload: dict = {
+                        "prompt": final_prompt,
+                        "batch_size": int(max(1, min(4, int(n_imgs)))),
+                    }
+                    if negative_prompt and negative_prompt.strip():
+                        payload["negative_prompt"] = negative_prompt.strip()
+                    if seed is not None:
+                        payload["seed"] = int(seed)
+                    if isinstance(steps, int):
+                        payload["steps"] = int(steps)
+                    if isinstance(width, int):
+                        payload["width"] = int(width)
+                    if isinstance(height, int):
+                        payload["height"] = int(height)
+                    if isinstance(cfg_scale, (int, float)):
+                        payload["cfg_scale"] = float(cfg_scale)
+                    if isinstance(sampler_name, str) and sampler_name.strip():
+                        payload["sampler_name"] = sampler_name.strip()
+                    if checkpoint:
+                        payload["override_settings"] = {"sd_model_checkpoint": checkpoint}
 
-            images = out.get("images")
-            if not isinstance(images, list) or not images:
-                raise RuntimeError("Image backend returned no images")
+                    out = _http_post_json(
+                        f"{A1111_BASE_URL}/sdapi/v1/txt2img",
+                        payload,
+                        timeout_s=max(30, int(timeout_ms / 1000)),
+                    )
+                    result_holder["out"] = out
+                finally:
+                    done_flag["done"] = True
+                    poller.join(timeout=0.5)
 
-            emitted = 0
-            for j, b64 in enumerate([s for s in images if isinstance(s, str) and s.strip()]):
-                emitted += 1
+                out = result_holder.get("out")
+                if not isinstance(out, dict):
+                    raise RuntimeError("Image backend returned an invalid response")
+                images = out.get("images")
+                if not isinstance(images, list) or not images:
+                    raise RuntimeError("Image backend returned no images")
+                return [f"data:image/png;base64,{s.strip()}" for s in images if isinstance(s, str) and s.strip()]
+
+            def gen_openai(kind: str, n_imgs: int) -> list[str]:
+                if kind == "z-image-turbo":
+                    return _openai_images_generate(
+                        base_url=Z_IMAGE_TURBO_BASE_URL,
+                        api_key=Z_IMAGE_TURBO_API_KEY,
+                        prompt=final_prompt,
+                        negative_prompt=negative_prompt,
+                        width=width,
+                        height=height,
+                        num_images=n_imgs,
+                        seed=seed,
+                        timeout_s=max(10, int(timeout_ms / 1000)),
+                    )
+                if kind == "ovis-image-7b":
+                    return _openai_images_generate(
+                        base_url=OVIS_IMAGE_7B_BASE_URL,
+                        api_key=OVIS_IMAGE_7B_API_KEY,
+                        prompt=final_prompt,
+                        negative_prompt=negative_prompt,
+                        width=width,
+                        height=height,
+                        num_images=n_imgs,
+                        seed=seed,
+                        timeout_s=max(10, int(timeout_ms / 1000)),
+                    )
+                raise RuntimeError(f"Unknown image model: {kind}")
+
+            low = (model or "").strip().lower()
+
+            if _is_image_council_model(low):
+                # Generate one candidate per backend and pick the best match.
+                emit("progress", {"model": model, "status": "council: generating candidates", "pct": 0.05})
+
+                candidates: list[dict] = []
+
+                def add_candidate(source: str, urls: list[str]) -> None:
+                    if not urls:
+                        return
+                    candidates.append({"source": source, "dataUrl": urls[0]})
+
+                # Z-Image-Turbo
+                try:
+                    emit("progress", {"model": model, "status": "council: z-image-turbo", "pct": 0.15})
+                    add_candidate("z-image-turbo", gen_openai("z-image-turbo", 1))
+                except Exception as e:
+                    emit("progress", {"model": model, "status": f"council: z-image-turbo failed ({str(e)[:80]})", "pct": 0.18})
+
+                # Ovis-Image-7B
+                try:
+                    emit("progress", {"model": model, "status": "council: ovis-image-7b", "pct": 0.35})
+                    add_candidate("ovis-image-7b", gen_openai("ovis-image-7b", 1))
+                except Exception as e:
+                    emit("progress", {"model": model, "status": f"council: ovis-image-7b failed ({str(e)[:80]})", "pct": 0.38})
+
+                # Stable Diffusion variant (A1111)
+                try:
+                    emit("progress", {"model": model, "status": f"council: {IMAGE_COUNCIL_SD_MODEL}", "pct": 0.55})
+                    add_candidate(IMAGE_COUNCIL_SD_MODEL, gen_a1111(IMAGE_COUNCIL_SD_MODEL, 1))
+                except Exception as e:
+                    emit("progress", {"model": model, "status": f"council: SD failed ({str(e)[:80]})", "pct": 0.58})
+
+                if not candidates:
+                    raise RuntimeError("Image council failed: no backends produced an image")
+
+                emit("progress", {"model": model, "status": "council: selecting best", "pct": 0.75})
+
+                # Use a vision judge (if available) to rank candidates.
+                judge = _pick_default_image_judge_model()
+                best = candidates[0]
+                best_score = -1.0
+                if judge:
+                    for cand in candidates:
+                        b64 = _parse_image_data_url(cand.get("dataUrl"))
+                        if not b64:
+                            continue
+                        score = _score_image_with_vision_judge(judge, final_prompt, b64, timeout_s=90)
+                        if isinstance(score, (int, float)) and float(score) > best_score:
+                            best_score = float(score)
+                            best = cand
+                else:
+                    # Heuristic fallback: if prompt mentions typography/text, prefer Ovis.
+                    p_low = final_prompt.lower()
+                    wants_text = any(k in p_low for k in ["text", "typography", "logo", "poster", "sign", "label", "font", "title"])
+                    if wants_text:
+                        for cand in candidates:
+                            if (cand.get("source") or "").lower() == "ovis-image-7b":
+                                best = cand
+                                break
+
+                emit("progress", {"model": model, "status": f"council: selected {best.get('source')}", "pct": 0.95})
+
                 emit(
                     "image",
                     {
                         "model": model,
                         "index": 0,
-                        "imageIndex": j,
-                        "dataUrl": f"data:image/png;base64,{b64.strip()}",
+                        "imageIndex": 0,
+                        "dataUrl": best.get("dataUrl"),
+                        "sourceModel": best.get("source"),
+                        **({"judgeModel": judge} if judge else {}),
+                        **({"judgeScore": best_score} if best_score >= 0 else {}),
                     },
                 )
 
-            if emitted == 0:
-                raise RuntimeError("Image backend returned empty image payload")
+                emit(
+                    "end",
+                    {
+                        "model": model,
+                        "ok": True,
+                        "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+                    },
+                )
+                return
 
-            emit(
-                "end",
-                {
-                    "model": model,
-                    "ok": True,
-                    "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
-                },
-            )
+            if low in {"z-image-turbo", "ovis-image-7b"}:
+                urls = gen_openai(low, int(num_images))
+                if not urls:
+                    raise RuntimeError("Image backend returned no images")
+                for j, u in enumerate(urls):
+                    emit(
+                        "image",
+                        {
+                            "model": model,
+                            "index": 0,
+                            "imageIndex": j,
+                            "dataUrl": u,
+                        },
+                    )
+                emit(
+                    "end",
+                    {
+                        "model": model,
+                        "ok": True,
+                        "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+                    },
+                )
+                return
+
+            # Default: Stable Diffusion via A1111.
+            if _image_model_uses_a1111(low):
+                urls = gen_a1111(model, int(num_images))
+                emitted = 0
+                for j, u in enumerate(urls):
+                    emitted += 1
+                    emit(
+                        "image",
+                        {
+                            "model": model,
+                            "index": 0,
+                            "imageIndex": j,
+                            "dataUrl": u,
+                        },
+                    )
+                if emitted == 0:
+                    raise RuntimeError("Image backend returned empty image payload")
+                emit(
+                    "end",
+                    {
+                        "model": model,
+                        "ok": True,
+                        "metrics": {"startedAtMs": started_at_ms, "completedAtMs": time.perf_counter() * 1000.0},
+                    },
+                )
+                return
+
+            raise RuntimeError(f"Unsupported image model: {model}")
         except Exception as exc:
             info = _classify_url_error(exc)
             err = info.get("message") or "Image generation failed"
             hint = None
-            if info.get("kind") in {"connection_refused", "unreachable", "timeout"}:
+            if info.get("kind") in {"connection_refused", "unreachable", "timeout"} and _image_model_uses_a1111(model):
                 hint = f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}"
             emit(
                 "image_error",
@@ -2305,7 +2592,7 @@ def council_stream(request):
             model = "stable-diffusion:latest"
 
         preset = _normalize_image_preset(auto_image.get("preset") or ("quality" if auto_image.get("quality") else None))
-        preset_defaults = _image_preset_defaults(preset)
+        preset_defaults = _image_preset_defaults(preset, model)
 
         # Fast, deterministic fallback prompt (compression happens later in the image stream).
         prompt_img = _build_sd_prompt_from_vision_and_final(vision_summary, final_text).strip()
@@ -3764,7 +4051,7 @@ def image_generate_start(request):
 
     # If a preset is specified, use it to fill in missing tuning values.
     if preset_val:
-        preset_defaults = _image_preset_defaults(preset_val)
+        preset_defaults = _image_preset_defaults(preset_val, model)
         if steps_val is None and isinstance(preset_defaults.get("steps"), int):
             steps_val = preset_defaults["steps"]
         if width_val is None and isinstance(preset_defaults.get("width"), int):
@@ -3788,27 +4075,47 @@ def image_generate_start(request):
     if not model:
         return JsonResponse({"error": "model is required"}, status=400)
 
-    # Preflight: validate the configured backend is reachable.
-    # We still return a stream id even when down so clients can receive an SSE image_error
-    # event (and council streaming won't be blocked).
-    preflight = _a1111_health_check(timeout_s=2.5)
+    # Preflight: only hard-check A1111 when the requested model actually uses it.
+    # For remote/OpenAI-style backends, we validate config and let runtime errors surface via SSE.
     preflight_error: dict | None = None
-    if preflight.get("ok") is not True:
-        preflight_error = {
-            "error": preflight.get("error") or "Image backend unreachable",
-            "details": preflight.get("details") or "",
-            "hint": preflight.get("hint")
-            or f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}",
-            "backend": preflight.get("backend"),
-            "url": preflight.get("url"),
-            "kind": preflight.get("kind"),
-            **({"autostart": preflight.get("autostart")} if isinstance(preflight.get("autostart"), dict) else {}),
-            **(
-                {"autostartError": preflight.get("autostartError")}
-                if isinstance(preflight.get("autostartError"), str) and preflight.get("autostartError")
-                else {}
-            ),
-        }
+    low_model = (model or "").strip().lower()
+    if low_model in {"z-image-turbo", "ovis-image-7b"}:
+        base = Z_IMAGE_TURBO_BASE_URL if low_model == "z-image-turbo" else OVIS_IMAGE_7B_BASE_URL
+        if not base:
+            preflight_error = {
+                "error": "Image backend URL not configured",
+                "details": "Missing environment variable for this model",
+                "hint": "Set PAKNA_Z_IMAGE_TURBO_URL or PAKNA_OVIS_IMAGE_7B_URL (OpenAI Images API compatible)",
+            }
+    elif _is_image_council_model(low_model):
+        # Council can proceed if at least one backend is available/configured.
+        has_any = bool(Z_IMAGE_TURBO_BASE_URL or OVIS_IMAGE_7B_BASE_URL)
+        if _a1111_health_check(timeout_s=1.5).get("ok") is True:
+            has_any = True
+        if not has_any:
+            preflight_error = {
+                "error": "No image backends configured",
+                "details": "Configure A1111 or set PAKNA_Z_IMAGE_TURBO_URL/PAKNA_OVIS_IMAGE_7B_URL",
+                "hint": "Start Automatic1111 (webui --api) or configure OpenAI-compatible image endpoints",
+            }
+    elif _image_model_uses_a1111(low_model):
+        preflight = _a1111_health_check(timeout_s=2.5)
+        if preflight.get("ok") is not True:
+            preflight_error = {
+                "error": preflight.get("error") or "Image backend unreachable",
+                "details": preflight.get("details") or "",
+                "hint": preflight.get("hint")
+                or f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}",
+                "backend": preflight.get("backend"),
+                "url": preflight.get("url"),
+                "kind": preflight.get("kind"),
+                **({"autostart": preflight.get("autostart")} if isinstance(preflight.get("autostart"), dict) else {}),
+                **(
+                    {"autostartError": preflight.get("autostartError")}
+                    if isinstance(preflight.get("autostartError"), str) and preflight.get("autostartError")
+                    else {}
+                ),
+            }
 
     stream = StreamRequest.objects.create(
         kind=StreamRequest.Kind.IMAGE,
@@ -3897,7 +4204,7 @@ def image_generate_stream(request):
 
     # Apply preset defaults for any missing tuning values.
     if preset_val:
-        preset_defaults = _image_preset_defaults(preset_val)
+        preset_defaults = _image_preset_defaults(preset_val, model)
         if steps_val is None and isinstance(preset_defaults.get("steps"), int):
             steps_val = preset_defaults["steps"]
         if width_val is None and isinstance(preset_defaults.get("width"), int):
@@ -3952,40 +4259,41 @@ def image_generate_stream(request):
         resp["X-Accel-Buffering"] = "no"
         return resp
 
-    # Re-check reachability right before starting the generation thread.
-    hc = _a1111_health_check(timeout_s=2.5)
-    if hc.get("ok") is not True:
-        def gen_down():
-            yield _sse("start", {"model": model})
-            yield _sse(
-                "image_error",
-                {
-                    "model": model,
-                    "error": hc.get("error") or "Image backend unreachable",
-                    "details": (hc.get("details") or "")[:2000],
-                    "hint": hc.get("hint")
-                    or f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}",
-                    **({"autostart": hc.get("autostart")} if isinstance(hc.get("autostart"), dict) else {}),
-                    **(
-                        {"autostartError": hc.get("autostartError")}
-                        if isinstance(hc.get("autostartError"), str) and hc.get("autostartError")
-                        else {}
-                    ),
-                },
-            )
-            yield _sse(
-                "end",
-                {
-                    "model": model,
-                    "ok": False,
-                    "error": hc.get("error") or "Image backend unreachable",
-                },
-            )
+    # Re-check A1111 reachability only if the requested model uses it.
+    if _image_model_uses_a1111(model) and not _is_image_council_model(model):
+        hc = _a1111_health_check(timeout_s=2.5)
+        if hc.get("ok") is not True:
+            def gen_down():
+                yield _sse("start", {"model": model})
+                yield _sse(
+                    "image_error",
+                    {
+                        "model": model,
+                        "error": hc.get("error") or "Image backend unreachable",
+                        "details": (hc.get("details") or "")[:2000],
+                        "hint": hc.get("hint")
+                        or f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}",
+                        **({"autostart": hc.get("autostart")} if isinstance(hc.get("autostart"), dict) else {}),
+                        **(
+                            {"autostartError": hc.get("autostartError")}
+                            if isinstance(hc.get("autostartError"), str) and hc.get("autostartError")
+                            else {}
+                        ),
+                    },
+                )
+                yield _sse(
+                    "end",
+                    {
+                        "model": model,
+                        "ok": False,
+                        "error": hc.get("error") or "Image backend unreachable",
+                    },
+                )
 
-        resp = StreamingHttpResponse(gen_down(), content_type="text/event-stream")
-        resp["Cache-Control"] = "no-cache"
-        resp["X-Accel-Buffering"] = "no"
-        return resp
+            resp = StreamingHttpResponse(gen_down(), content_type="text/event-stream")
+            resp["Cache-Control"] = "no-cache"
+            resp["X-Accel-Buffering"] = "no"
+            return resp
 
     q: Queue[tuple[str, dict] | None] = Queue()
     _start_image_generation_thread(

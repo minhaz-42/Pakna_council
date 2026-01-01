@@ -44,6 +44,9 @@ function normalizeRefinedPrompt(s: string): string {
 export const defaultImageModels: Array<{ id: string; label: string; tag: string }> = [
   { id: "sd", label: "Stable Diffusion", tag: "stable-diffusion:latest" },
   { id: "sdxl", label: "Stable Diffusion XL", tag: "stable-diffusion:xl" },
+  { id: "zimg", label: "Z-Image-Turbo", tag: "z-image-turbo" },
+  { id: "ovis", label: "Ovis-Image-7B", tag: "ovis-image-7b" },
+  { id: "imgc", label: "Image Council (3 models)", tag: "image-council:default" },
 ];
 
 type ImageState = {
