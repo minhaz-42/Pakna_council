@@ -14,6 +14,7 @@ from app.vision_handler import (
     cleanup_temp_images,
     save_temp_image,
     validate_image,
+    MAX_IMAGE_SIZE_BYTES,
 )
 
 
@@ -68,8 +69,7 @@ class TestImageValidation:
         """Test rejection of image exceeding size limit."""
         # Create an image that's too large in bytes
         with pytest.raises(VisionValidationError, match="Image too large"):
-            # Simulate large image data
-            validate_image(b"x" * (6 * 1024 * 1024), "test.jpg")
+            validate_image(b"x" * (MAX_IMAGE_SIZE_BYTES + 1), "test.jpg")
 
     def test_unsupported_format(self):
         """Test rejection of unsupported image format."""
