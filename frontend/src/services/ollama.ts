@@ -1,6 +1,11 @@
 export type ImageGenerateStartRequest = {
   model: string;
   prompt: string;
+  // Optional: when provided, backend will run img2img (A1111) instead of txt2img.
+  initImageDataUrl?: string;
+  // Preferred: upload image via /api/vision/upload/ and pass the returned image_path.
+  initImagePath?: string;
+  denoisingStrength?: number;
   preset?: "fast" | "quality" | string;
   negativePrompt?: string;
   seed?: number;

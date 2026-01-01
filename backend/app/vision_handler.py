@@ -15,7 +15,8 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 # Configuration
-MAX_IMAGE_SIZE_MB = 5
+# Used by /api/vision/upload/. Keep this reasonably high so phone photos work.
+MAX_IMAGE_SIZE_MB = 50
 MAX_IMAGE_SIZE_BYTES = MAX_IMAGE_SIZE_MB * 1024 * 1024
 SUPPORTED_FORMATS = {"image/jpeg", "image/png", "image/webp"}
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -28,13 +29,112 @@ class VisionValidationError(Exception):
     pass
 
 
+def normalize_uploaded_image(
+    image_bytes: bytes,
+    filename: str = "image",
+    content_type_hint: str | None = None,
+) -> tuple[bytes, str, str | None]:
+    """Normalize uploads into a supported format.
+
+    Currently:
+    - Best-effort converts HEIC/HEIF -> JPEG (common on iPhones).
+
+    Returns:
+        (normalized_bytes, normalized_filename, normalized_content_type_hint)
+    """
+    hint = (content_type_hint or "").strip().lower()
+    ext = Path(filename).suffix.lower()
+
+    is_heic = ext in {".heic", ".heif"} or hint in {
+        "image/heic",
+        "image/heif",
+        "image/heif-sequence",
+        "image/heic-sequence",
+    }
+
+    # Always try to open with PIL so we can normalize orientation and downscale
+    # large phone photos to fit our supported bounds.
+    try:
+        from PIL import Image, ImageOps
+        from io import BytesIO
+    except Exception:
+        # No PIL: we can only special-case HEIC (if supported) below; otherwise return original bytes.
+        if not is_heic:
+            return image_bytes, filename, content_type_hint
+        Image = None  # type: ignore
+        ImageOps = None  # type: ignore
+        BytesIO = None  # type: ignore
+
+    # Register HEIC support if needed.
+    if is_heic:
+        try:
+            import pillow_heif  # type: ignore
+
+            pillow_heif.register_heif_opener()
+        except Exception:
+            raise VisionValidationError(
+                "HEIC images are not supported yet on this server. "
+                "Please convert to JPG/PNG and retry. "
+                "(Optional server fix: install pillow-heif)"
+            )
+
+    # If PIL is available, normalize orientation + downscale if needed.
+    if "Image" in locals() and Image is not None:  # type: ignore
+        try:
+            img = Image.open(BytesIO(image_bytes))
+            # Fix iPhone/EXIF orientation.
+            img = ImageOps.exif_transpose(img)
+
+            w, h = img.size
+            max_dim = 4096
+            if w > max_dim or h > max_dim:
+                scale = min(max_dim / float(w), max_dim / float(h))
+                nw = max(1, int(round(w * scale)))
+                nh = max(1, int(round(h * scale)))
+                try:
+                    resample = Image.Resampling.LANCZOS  # Pillow>=9
+                except Exception:
+                    resample = Image.LANCZOS
+                img = img.resize((nw, nh), resample=resample)
+
+            # Decide output type.
+            # - HEIC -> JPEG
+            # - PNG with alpha -> PNG
+            # - Otherwise JPEG (smaller, universally supported)
+            out = BytesIO()
+            has_alpha = img.mode in {"RGBA", "LA"} or (img.mode == "P" and "transparency" in img.info)
+
+            if (not is_heic) and ext == ".png" and has_alpha:
+                img.save(out, format="PNG", optimize=True)
+                new_name = str(Path(filename).with_suffix(".png").name or "image.png")
+                return out.getvalue(), new_name, "image/png"
+
+            # JPEG path
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(out, format="JPEG", quality=90, optimize=True)
+            new_name = str(Path(filename).with_suffix(".jpg").name or "image.jpg")
+            return out.getvalue(), new_name, "image/jpeg"
+        except VisionValidationError:
+            raise
+        except Exception as e:
+            # If normalization fails for non-HEIC, fall back to original bytes and let validate_image
+            # handle the error message.
+            if not is_heic:
+                logger.info(f"Vision upload: normalization failed; falling back to original bytes ({e})")
+                return image_bytes, filename, content_type_hint
+            raise VisionValidationError(f"Failed to decode HEIC image: {str(e)}")
+
+    return image_bytes, filename, content_type_hint
+
+
 def _ensure_temp_dir() -> Path:
     """Create temporary image directory if needed."""
     TEMP_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
     return TEMP_IMAGES_DIR
 
 
-def validate_image(image_bytes: bytes, filename: str = "image") -> tuple[str, int, int]:
+def validate_image(image_bytes: bytes, filename: str = "image", content_type_hint: str | None = None) -> tuple[str, int, int]:
     """Validate image format, size, and type.
     
     Args:
@@ -57,17 +157,47 @@ def validate_image(image_bytes: bytes, filename: str = "image") -> tuple[str, in
         )
     
     # Detect MIME type
+    # Prefer browser-provided content type (more reliable than filename).
+    hint = (content_type_hint or "").strip().lower()
+    # Normalize common aliases
+    if hint == "image/jpg":
+        hint = "image/jpeg"
+    if hint == "image/pjpeg":
+        hint = "image/jpeg"
     mime_type, _ = mimetypes.guess_type(filename)
-    if not mime_type or mime_type not in SUPPORTED_FORMATS:
+    mime = (mime_type or "").strip().lower()
+    # Only trust the hint if it looks like a real image type. Browsers/proxies
+    # sometimes send application/octet-stream for perfectly valid images.
+    hint_is_image = hint.startswith("image/") and hint not in {"image/octet-stream"}
+    hint_is_generic = hint in {"application/octet-stream", "binary/octet-stream"}
+    chosen = (hint if (hint_is_image and not hint_is_generic) else "") or mime
+
+    if not chosen:
         raise VisionValidationError(
-            f"Unsupported format: {mime_type}. "
-            f"Supported: {', '.join(SUPPORTED_FORMATS)}"
+            "Could not detect image type. Please upload a .jpg, .png, or .webp file."
         )
+
+    if chosen not in SUPPORTED_FORMATS:
+        # Common iPhone format; many server environments don't support decoding it.
+        if "heic" in chosen or Path(filename).suffix.lower() == ".heic":
+            raise VisionValidationError(
+                "HEIC images are not supported yet. Please convert to JPG/PNG and retry."
+            )
+        raise VisionValidationError(
+            f"Unsupported format: {chosen}. "
+            f"(content_type={hint or 'unknown'}, filename_guess={mime or 'unknown'}) "
+            f"Supported: {', '.join(sorted(SUPPORTED_FORMATS))}"
+        )
+
+    mime_type = chosen
     
-    # Validate file extension
+    # Extension checks are best-effort: browsers sometimes upload with missing or generic names.
     ext = Path(filename).suffix.lower()
-    if ext not in SUPPORTED_EXTENSIONS:
-        raise VisionValidationError(f"Unsupported extension: {ext}")
+    if ext == ".heic":
+        raise VisionValidationError("HEIC images are not supported yet. Please convert to JPG/PNG and retry.")
+    if ext and ext not in SUPPORTED_EXTENSIONS:
+        # If the mime type is already validated, don't hard-fail on the extension.
+        logger.info(f"Vision upload: unusual extension {ext} for mime {mime_type}; allowing based on content type")
     
     # Try to get image dimensions (basic validation via PIL)
     try:

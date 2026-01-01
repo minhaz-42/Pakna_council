@@ -24,17 +24,24 @@ def _print_startup_diagnostics() -> None:
 
     from . import views
 
-    def _safe_get_json(url: str, timeout_s: float) -> tuple[bool, dict | None, str | None]:
-        try:
-            req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
-            with urllib.request.urlopen(req, timeout=max(1, int(timeout_s))) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                data = json.loads(raw) if raw else None
-                return True, data if isinstance(data, dict) else None, None
-        except urllib.error.URLError as exc:
-            return False, None, str(getattr(exc, "reason", exc))
-        except Exception as exc:
-            return False, None, str(exc)
+    def _safe_get_json(url: str, timeout_s: float, retries: int = 1) -> tuple[bool, dict | None, str | None]:
+        last_err: str | None = None
+        for attempt in range(max(1, int(retries))):
+            try:
+                req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+                with urllib.request.urlopen(req, timeout=max(1, float(timeout_s))) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    data = json.loads(raw) if raw else None
+                    return True, data if isinstance(data, dict) else None, None
+            except urllib.error.URLError as exc:
+                last_err = str(getattr(exc, "reason", exc))
+            except Exception as exc:
+                last_err = str(exc)
+
+            # Small backoff for cold-starting Ollama.
+            time.sleep(0.25 + 0.25 * attempt)
+
+        return False, None, last_err
 
     # Small delay so the startup banner prints first.
     time.sleep(0.25)
@@ -46,7 +53,13 @@ def _print_startup_diagnostics() -> None:
     print("\n=== Pakna startup checks ===")
 
     # Ollama
-    ok, data, err = _safe_get_json(f"{views.OLLAMA_BASE_URL}/api/tags", timeout_s=2.5)
+    ollama_timeout_s = float(os.getenv("PAKNA_OLLAMA_STARTUP_TIMEOUT_S", "6"))
+    ollama_retries = int(os.getenv("PAKNA_OLLAMA_STARTUP_RETRIES", "3"))
+    ok, data, err = _safe_get_json(
+        f"{views.OLLAMA_BASE_URL}/api/tags",
+        timeout_s=ollama_timeout_s,
+        retries=ollama_retries,
+    )
     if ok:
         models = (data or {}).get("models") if isinstance(data, dict) else None
         count = len(models) if isinstance(models, list) else 0
@@ -59,7 +72,10 @@ def _print_startup_diagnostics() -> None:
         more = f" (+{len(names) - 6} more)" if len(names) > 6 else ""
         print(f"Ollama: OK @ {views.OLLAMA_BASE_URL} ({count} models){': ' + sample + more if sample else ''}")
     else:
-        print(f"Ollama: FAILED @ {views.OLLAMA_BASE_URL} ({err or 'unreachable'})")
+        msg = err or "unreachable"
+        hint = "macOS: brew services start ollama  (or run: ollama serve)"
+        print(f"Ollama: FAILED @ {views.OLLAMA_BASE_URL} ({msg})")
+        print(f"  Hint: {hint}")
 
     # A1111
     hc = views._a1111_health_check(timeout_s=2.5)

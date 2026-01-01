@@ -87,6 +87,12 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
+# Upload limits
+# The vision upload endpoint supports phone-sized images. Django defaults are ~2.5MB,
+# which can cause 400 responses before our view runs.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024
+FILE_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024
+
 # Django REST Framework + JWT configuration
 from datetime import timedelta
 

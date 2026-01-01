@@ -136,12 +136,16 @@ export function ChatPanel() {
                     <div className="whitespace-pre-wrap text-sm leading-relaxed">
                       {round.user.text}
                     </div>
-                    {round.user.imageDataUrl && round.user.text.startsWith("Camera motion event.") ? (
+                    {round.user.imageDataUrl ? (
                       <div className="mt-3">
                         <ImageMessage
                           dataUrl={round.user.imageDataUrl}
-                          title="Camera Snapshot"
-                          filename={`pakna-camera-${round.user.id}.png`}
+                          title={round.user.text.startsWith("Camera motion event.") ? "Camera Snapshot" : "Uploaded Image"}
+                          filename={
+                            round.user.text.startsWith("Camera motion event.")
+                              ? `pakna-camera-${round.user.id}.png`
+                              : `pakna-upload-${round.user.id}.png`
+                          }
                         />
                       </div>
                     ) : null}

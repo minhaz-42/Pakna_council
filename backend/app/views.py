@@ -1,10 +1,12 @@
 from pathlib import Path
+import base64
 import os
 import json
 import socket
 import shutil
 import subprocess
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,7 +44,9 @@ from .vision_handler import (
     cleanup_temp_images,
     encode_image_to_base64,
     log_vision_operation,
+    normalize_uploaded_image,
     save_temp_image,
+    TEMP_IMAGES_DIR,
     validate_image,
 )
 
@@ -846,6 +850,119 @@ def _openai_images_generate(
     return results
 
 
+def _normalize_openai_images_edits_endpoint(base_url: str) -> str:
+    u = (base_url or "").strip()
+    if not u:
+        return ""
+    u = u.rstrip("/")
+    low = u.lower()
+    if low.endswith("/v1/images/edits"):
+        return u
+    if low.endswith("/v1"):
+        return f"{u}/images/edits"
+    return f"{u}/v1/images/edits"
+
+
+def _http_post_multipart(
+    url: str,
+    *,
+    fields: dict[str, str],
+    files: list[tuple[str, str, bytes, str]],
+    headers: dict[str, str] | None = None,
+    timeout_s: int = 600,
+) -> dict:
+    """POST multipart/form-data, returning decoded JSON dict."""
+
+    boundary = f"----PaknaBoundary{uuid.uuid4().hex}"
+
+    def part_header(name: str, value: str) -> bytes:
+        return (
+            f"--{boundary}\r\n"
+            f"Content-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+            f"{value}\r\n"
+        ).encode("utf-8")
+
+    body = bytearray()
+    for k, v in (fields or {}).items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        body += part_header(k, v)
+
+    for field_name, filename, data, mime in files:
+        if not isinstance(field_name, str) or not isinstance(filename, str) or not isinstance(data, (bytes, bytearray)):
+            continue
+        mime_type = mime if isinstance(mime, str) and mime.strip() else "application/octet-stream"
+        body += (
+            f"--{boundary}\r\n"
+            f"Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: {mime_type}\r\n\r\n"
+        ).encode("utf-8")
+        body += bytes(data)
+        body += b"\r\n"
+
+    body += f"--{boundary}--\r\n".encode("utf-8")
+
+    h: dict[str, str] = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Accept": "application/json"}
+    if headers:
+        for k, v in headers.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                h[k] = v
+
+    req = urllib.request.Request(url, data=bytes(body), headers=h, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        out = json.loads(raw) if raw else {}
+        return out if isinstance(out, dict) else {}
+
+
+def _openai_images_edit(
+    *,
+    base_url: str,
+    api_key: str | None,
+    prompt: str,
+    image_bytes: bytes,
+    image_filename: str,
+    num_images: int,
+    timeout_s: int,
+) -> list[str]:
+    """Return list of data URLs via an OpenAI-compatible Images Edits API."""
+
+    endpoint = _normalize_openai_images_edits_endpoint(base_url)
+    if not endpoint:
+        raise RuntimeError("Image backend URL not configured")
+
+    headers: dict[str, str] = {}
+    if isinstance(api_key, str) and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    fields: dict[str, str] = {
+        "prompt": (prompt or "").strip(),
+        "n": str(int(max(1, min(4, int(num_images))))),
+        "response_format": "b64_json",
+    }
+    out = _http_post_multipart(
+        endpoint,
+        fields=fields,
+        files=[("image", image_filename or "image.png", image_bytes, "image/png")],
+        headers=headers,
+        timeout_s=timeout_s,
+    )
+    data = out.get("data")
+    if not isinstance(data, list) or not data:
+        raise RuntimeError("Image backend returned no images")
+
+    results: list[str] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        b64 = item.get("b64_json")
+        if isinstance(b64, str) and b64.strip():
+            results.append(f"data:image/png;base64,{b64.strip()}")
+    if not results:
+        raise RuntimeError("Image backend returned an unsupported format (expected b64_json)")
+    return results
+
+
 def _is_image_council_model(model_tag: str) -> bool:
     t = (model_tag or "").strip().lower()
     return t == "image-council" or t.startswith("image-council:")
@@ -1099,6 +1216,9 @@ def _start_image_generation_thread(
     model: str,
     prompt: str,
     negative_prompt: str | None,
+    init_image_data_url: str | None,
+    init_image_path: str | None,
+    denoising_strength: float | None,
     seed: int | None,
     num_images: int,
     steps: int | None,
@@ -1120,7 +1240,7 @@ def _start_image_generation_thread(
 
             final_prompt = (prompt or "").strip()
 
-            def gen_a1111(ui_model: str, n_imgs: int) -> list[str]:
+            def gen_a1111(ui_model: str, n_imgs: int, init_data_url: str | None, denoise_override: float | None = None) -> list[str]:
                 if IMAGE_GEN_BACKEND == "disabled":
                     raise RuntimeError("Image generation is disabled on the server")
                 if IMAGE_GEN_BACKEND != "a1111":
@@ -1132,6 +1252,17 @@ def _start_image_generation_thread(
                     raise RuntimeError(hc.get("error") or "Image backend unreachable")
 
                 checkpoint = _a1111_checkpoint_from_ui_model(ui_model)
+
+                init_b64: str | None = None
+                if init_data_url and str(init_data_url).strip():
+                    init_b64 = _parse_image_data_url(init_data_url)
+                    if not init_b64:
+                        raise RuntimeError("Invalid init image (expected a data URL)")
+                elif init_image_path and str(init_image_path).strip():
+                    p = _resolve_vision_temp_image_path(init_image_path)
+                    if not p:
+                        raise RuntimeError("Invalid init image path")
+                    init_b64 = encode_image_to_base64(p)
 
                 # A1111 returns images at end; stream progress by polling /progress.
                 done_flag = {"done": False}
@@ -1162,6 +1293,17 @@ def _start_image_generation_thread(
                         "prompt": final_prompt,
                         "batch_size": int(max(1, min(4, int(n_imgs)))),
                     }
+
+                    # If an init image is provided, use img2img instead of txt2img.
+                    endpoint = f"{A1111_BASE_URL}/sdapi/v1/txt2img"
+                    if init_b64:
+                        endpoint = f"{A1111_BASE_URL}/sdapi/v1/img2img"
+                        payload["init_images"] = [init_b64]
+                        # Reasonable default for "modify" while preserving structure.
+                        ds_in = denoise_override if isinstance(denoise_override, (int, float)) else denoising_strength
+                        ds = float(ds_in) if isinstance(ds_in, (int, float)) else 0.60
+                        payload["denoising_strength"] = max(0.05, min(0.95, ds))
+
                     if negative_prompt and negative_prompt.strip():
                         payload["negative_prompt"] = negative_prompt.strip()
                     if seed is not None:
@@ -1180,7 +1322,7 @@ def _start_image_generation_thread(
                         payload["override_settings"] = {"sd_model_checkpoint": checkpoint}
 
                     out = _http_post_json(
-                        f"{A1111_BASE_URL}/sdapi/v1/txt2img",
+                        endpoint,
                         payload,
                         timeout_s=max(30, int(timeout_ms / 1000)),
                     )
@@ -1197,8 +1339,36 @@ def _start_image_generation_thread(
                     raise RuntimeError("Image backend returned no images")
                 return [f"data:image/png;base64,{s.strip()}" for s in images if isinstance(s, str) and s.strip()]
 
+            def _get_init_image_bytes() -> tuple[bytes, str] | None:
+                if init_image_path and str(init_image_path).strip():
+                    pth = _resolve_vision_temp_image_path(init_image_path)
+                    if not pth:
+                        return None
+                    return (pth.read_bytes(), pth.name)
+                if init_image_data_url and str(init_image_data_url).strip():
+                    b64 = _parse_image_data_url(init_image_data_url)
+                    if not b64:
+                        return None
+                    try:
+                        return (base64.b64decode(b64), "image.png")
+                    except Exception:
+                        return None
+                return None
+
             def gen_openai(kind: str, n_imgs: int) -> list[str]:
+                init_blob = _get_init_image_bytes()
                 if kind == "z-image-turbo":
+                    if init_blob:
+                        img_bytes, img_name = init_blob
+                        return _openai_images_edit(
+                            base_url=Z_IMAGE_TURBO_BASE_URL,
+                            api_key=Z_IMAGE_TURBO_API_KEY,
+                            prompt=final_prompt,
+                            image_bytes=img_bytes,
+                            image_filename=img_name,
+                            num_images=n_imgs,
+                            timeout_s=max(10, int(timeout_ms / 1000)),
+                        )
                     return _openai_images_generate(
                         base_url=Z_IMAGE_TURBO_BASE_URL,
                         api_key=Z_IMAGE_TURBO_API_KEY,
@@ -1211,6 +1381,17 @@ def _start_image_generation_thread(
                         timeout_s=max(10, int(timeout_ms / 1000)),
                     )
                 if kind == "ovis-image-7b":
+                    if init_blob:
+                        img_bytes, img_name = init_blob
+                        return _openai_images_edit(
+                            base_url=OVIS_IMAGE_7B_BASE_URL,
+                            api_key=OVIS_IMAGE_7B_API_KEY,
+                            prompt=final_prompt,
+                            image_bytes=img_bytes,
+                            image_filename=img_name,
+                            num_images=n_imgs,
+                            timeout_s=max(10, int(timeout_ms / 1000)),
+                        )
                     return _openai_images_generate(
                         base_url=OVIS_IMAGE_7B_BASE_URL,
                         api_key=OVIS_IMAGE_7B_API_KEY,
@@ -1254,7 +1435,14 @@ def _start_image_generation_thread(
                 # Stable Diffusion variant (A1111)
                 try:
                     emit("progress", {"model": model, "status": f"council: {IMAGE_COUNCIL_SD_MODEL}", "pct": 0.55})
-                    add_candidate(IMAGE_COUNCIL_SD_MODEL, gen_a1111(IMAGE_COUNCIL_SD_MODEL, 1))
+                    if init_image_data_url or init_image_path:
+                        # For img2img, generate multiple strengths and let judge pick.
+                        strengths = [0.35, 0.55, 0.75]
+                        for i, ds in enumerate(strengths):
+                            add_candidate(f"{IMAGE_COUNCIL_SD_MODEL} (strength {ds:.2f})", gen_a1111(IMAGE_COUNCIL_SD_MODEL, 1, init_image_data_url, ds))
+                            emit("progress", {"model": model, "status": f"council: SD img2img strength {ds:.2f}", "pct": 0.55 + 0.06 * i})
+                    else:
+                        add_candidate(IMAGE_COUNCIL_SD_MODEL, gen_a1111(IMAGE_COUNCIL_SD_MODEL, 1, None))
                 except Exception as e:
                     emit("progress", {"model": model, "status": f"council: SD failed ({str(e)[:80]})", "pct": 0.58})
 
@@ -1312,6 +1500,8 @@ def _start_image_generation_thread(
                 return
 
             if low in {"z-image-turbo", "ovis-image-7b"}:
+                if init_image_data_url and str(init_image_data_url).strip():
+                    raise RuntimeError("Image-to-image is only supported for Stable Diffusion models")
                 urls = gen_openai(low, int(num_images))
                 if not urls:
                     raise RuntimeError("Image backend returned no images")
@@ -1337,7 +1527,7 @@ def _start_image_generation_thread(
 
             # Default: Stable Diffusion via A1111.
             if _image_model_uses_a1111(low):
-                urls = gen_a1111(model, int(num_images))
+                urls = gen_a1111(model, int(num_images), init_image_data_url)
                 emitted = 0
                 for j, u in enumerate(urls):
                     emitted += 1
@@ -1502,6 +1692,28 @@ def _parse_image_data_url(data_url: object) -> str | None:
         return None
     b64 = s[idx + len(marker) :].strip()
     return b64 or None
+
+
+def _resolve_vision_temp_image_path(path_str: object) -> Path | None:
+    """Resolve and validate an uploaded image path.
+
+    Only allows files inside the temp upload dir used by /api/vision/upload/.
+    """
+    if not isinstance(path_str, str):
+        return None
+    s = path_str.strip()
+    if not s:
+        return None
+    try:
+        p = Path(s).expanduser().resolve()
+        base = TEMP_IMAGES_DIR.resolve()
+        if not p.is_relative_to(base):
+            return None
+        if not p.exists() or not p.is_file():
+            return None
+        return p
+    except Exception:
+        return None
 
 
 def _is_vision_model(model_tag: str) -> bool:
@@ -2161,6 +2373,11 @@ def chat(request):
 
     prompt, image_data_url = _extract_text_and_image_from_body(body)
 
+    image_path = body.get("imagePath") or body.get("image_path")
+    image_path = image_path.strip() if isinstance(image_path, str) and image_path.strip() else None
+    if image_path and not _resolve_vision_temp_image_path(image_path):
+        return JsonResponse({"error": "Invalid imagePath"}, status=400)
+
     vision_summary = body.get("visionSummary")
     vision_summary = vision_summary.strip() if isinstance(vision_summary, str) and vision_summary.strip() else None
 
@@ -2179,7 +2396,7 @@ def chat(request):
 
     models = [m.strip() for m in models if isinstance(m, str) and m.strip()]
 
-    if not prompt and not image_data_url:
+    if not prompt and not image_data_url and not image_path:
         return JsonResponse({"error": "prompt is required (or include an image)"}, status=400)
     if not models:
         return JsonResponse({"error": "models is required"}, status=400)
@@ -2442,13 +2659,18 @@ def council_stream_start(request):
         return JsonResponse({"error": "models must be a list (or string)"}, status=400)
     models = [m.strip() for m in models if isinstance(m, str) and m.strip()]
 
-    if not prompt and not image_data_url:
+    image_path = body.get("imagePath") or body.get("image_path")
+    image_path = image_path.strip() if isinstance(image_path, str) and image_path.strip() else None
+    if image_path and not _resolve_vision_temp_image_path(image_path):
+        return JsonResponse({"error": "Invalid imagePath"}, status=400)
+
+    if not prompt and not image_data_url and not image_path:
         return JsonResponse({"error": "prompt is required (or include an image)"}, status=400)
     if not models:
         return JsonResponse({"error": "models is required"}, status=400)
 
     warning: str | None = None
-    if image_data_url:
+    if image_data_url or image_path:
         vision_models = [m for m in models if _is_vision_model(m)]
         if not vision_models:
             # Don't hard-fail: still run a text-only council and ignore the image.
@@ -2494,7 +2716,7 @@ def council_stream_start(request):
                 text=prompt,
                 metrics={
                     "councilType": "general",
-                    **({"imageDataUrl": image_data_url} if isinstance(image_data_url, str) and image_data_url else {}),
+                    **({"hasImage": True} if (image_data_url or image_path) else {}),
                     **({"visionSummary": vision_summary} if isinstance(vision_summary, str) and vision_summary else {}),
                 },
             )
@@ -2508,6 +2730,7 @@ def council_stream_start(request):
             "history": history,
             "models": models,
             "image": image_data_url,
+            "imagePath": image_path,
             "visionSummary": vision_summary,
             "autoImage": auto_image,
             "councilRunId": str(council_run.id),
@@ -2565,6 +2788,7 @@ def council_stream(request):
     history = payload.get("history")
     models = payload.get("models")
     image_data_url = payload.get("image")
+    image_path = payload.get("imagePath") or payload.get("image_path")
     vision_summary = payload.get("visionSummary")
     vision_summary = vision_summary.strip() if isinstance(vision_summary, str) and vision_summary.strip() else None
     auto_image = payload.get("autoImage") if isinstance(payload.get("autoImage"), dict) else None
@@ -2648,6 +2872,13 @@ def council_stream(request):
         b64 = _parse_image_data_url(image_data_url)
         if b64:
             images_b64 = [b64]
+    elif image_path:
+        p = _resolve_vision_temp_image_path(image_path)
+        if p:
+            try:
+                images_b64 = [encode_image_to_base64(p)]
+            except Exception:
+                images_b64 = []
 
     q: Queue[tuple[str, dict]] = Queue()
     answers_by_model: dict[str, dict] = {}
@@ -3676,24 +3907,46 @@ def vision_upload(request):
     """
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
-    
-    if "image" not in request.FILES:
+
+    # Be tolerant about the form field name. Frontends sometimes use `file`.
+    uploaded_file = None
+    if "image" in request.FILES:
+        uploaded_file = request.FILES["image"]
+    elif "file" in request.FILES:
+        uploaded_file = request.FILES["file"]
+    elif len(request.FILES) == 1:
+        uploaded_file = next(iter(request.FILES.values()))
+
+    if uploaded_file is None:
         return JsonResponse(
-            {"ok": False, "error": "Missing 'image' field"},
+            {
+                "ok": False,
+                "error": "Missing image file field (expected multipart/form-data with field 'image')",
+                "details": {
+                    "content_type": request.META.get("CONTENT_TYPE", ""),
+                    "files_keys": list(request.FILES.keys()),
+                    "post_keys": list(request.POST.keys()),
+                },
+            },
             status=400,
         )
-    
-    uploaded_file = request.FILES["image"]
     
     try:
         # Read file bytes
         image_bytes = uploaded_file.read()
+
+        # Normalize (e.g., HEIC -> JPEG) before validation.
+        norm_bytes, norm_name, norm_ct = normalize_uploaded_image(
+            image_bytes,
+            getattr(uploaded_file, "name", "image"),
+            getattr(uploaded_file, "content_type", None),
+        )
         
         # Validate image
-        mime_type, width, height = validate_image(image_bytes, uploaded_file.name)
+        mime_type, width, height = validate_image(norm_bytes, norm_name, norm_ct)
         
         # Save to temp directory
-        temp_path = save_temp_image(image_bytes, uploaded_file.name)
+        temp_path = save_temp_image(norm_bytes, norm_name)
         
         # Generate image ID
         image_id = f"vision-{temp_path.stem}"
@@ -3713,13 +3966,38 @@ def vision_upload(request):
             "width": width,
             "height": height,
             "format": mime_type,
-            "size_kb": len(image_bytes) / 1024.0,
+            "size_kb": len(norm_bytes) / 1024.0,
         })
     
     except VisionValidationError as e:
-        logger.warning(f"Vision image validation failed: {str(e)}")
+        logger.warning(
+            f"Vision image validation failed: {str(e)} (name={getattr(uploaded_file, 'name', '')}, "
+            f"content_type={getattr(uploaded_file, 'content_type', '')}, size={getattr(uploaded_file, 'size', '')})"
+        )
+        if getattr(settings, "DEBUG", False):
+            try:
+                print(
+                    "Vision upload validation failed:",
+                    str(e),
+                    "name=", getattr(uploaded_file, "name", ""),
+                    "content_type=", getattr(uploaded_file, "content_type", ""),
+                    "size=", getattr(uploaded_file, "size", ""),
+                    "request_content_type=", request.META.get("CONTENT_TYPE", ""),
+                    flush=True,
+                )
+            except Exception:
+                pass
         return JsonResponse(
-            {"ok": False, "error": str(e)},
+            {
+                "ok": False,
+                "error": str(e),
+                "details": {
+                    "filename": getattr(uploaded_file, "name", ""),
+                    "content_type_hint": getattr(uploaded_file, "content_type", ""),
+                    "size_bytes": getattr(uploaded_file, "size", None),
+                    "request_content_type": request.META.get("CONTENT_TYPE", ""),
+                },
+            },
             status=400,
         )
     except Exception as e:
@@ -3982,6 +4260,9 @@ def image_generate_start(request):
     model = body.get("model")
     prompt = body.get("prompt")
     negative_prompt = body.get("negativePrompt")
+    init_image_data_url = body.get("initImageDataUrl")
+    init_image_path = body.get("initImagePath") or body.get("init_image_path")
+    denoising_strength = body.get("denoisingStrength")
     seed = body.get("seed")
     num_images = body.get("numImages")
     steps = body.get("steps")
@@ -3995,6 +4276,19 @@ def image_generate_start(request):
     model = model.strip() if isinstance(model, str) else ""
     prompt = prompt.strip() if isinstance(prompt, str) else ""
     negative_prompt = negative_prompt.strip() if isinstance(negative_prompt, str) else None
+    init_image_data_url = init_image_data_url.strip() if isinstance(init_image_data_url, str) and init_image_data_url.strip() else None
+    init_image_path = init_image_path.strip() if isinstance(init_image_path, str) and init_image_path.strip() else None
+
+    denoise_val: float | None = None
+    if isinstance(denoising_strength, (int, float)):
+        denoise_val = float(denoising_strength)
+    elif isinstance(denoising_strength, str):
+        try:
+            denoise_val = float(denoising_strength.strip())
+        except Exception:
+            denoise_val = None
+    if denoise_val is not None:
+        denoise_val = max(0.05, min(0.95, denoise_val))
     seed_val: int | None = None
     if isinstance(seed, int):
         seed_val = seed
@@ -4075,6 +4369,17 @@ def image_generate_start(request):
     if not model:
         return JsonResponse({"error": "model is required"}, status=400)
 
+    low_model = (model or "").strip().lower()
+    if (init_image_data_url or init_image_path) and not (_image_model_uses_a1111(model) or _is_image_council_model(low_model)):
+        return JsonResponse(
+            {"error": "Init image is only supported for stable-diffusion:* models"},
+            status=400,
+        )
+
+    if init_image_path:
+        if not _resolve_vision_temp_image_path(init_image_path):
+            return JsonResponse({"error": "Invalid initImagePath"}, status=400)
+
     # Preflight: only hard-check A1111 when the requested model actually uses it.
     # For remote/OpenAI-style backends, we validate config and let runtime errors surface via SSE.
     preflight_error: dict | None = None
@@ -4123,6 +4428,9 @@ def image_generate_start(request):
             "model": model,
             "prompt": prompt,
             "negativePrompt": negative_prompt,
+            "initImageDataUrl": init_image_data_url,
+            "initImagePath": init_image_path,
+            "denoisingStrength": denoise_val,
             "seed": seed_val,
             "numImages": n,
             "steps": steps_val,
@@ -4153,6 +4461,15 @@ def image_generate_stream(request):
     model = (payload.get("model") or "").strip()
     prompt = (payload.get("prompt") or "").strip()
     preflight_error = payload.get("__preflightError") if isinstance(payload.get("__preflightError"), dict) else None
+
+    init_image_data_url = payload.get("initImageDataUrl")
+    init_image_data_url = init_image_data_url.strip() if isinstance(init_image_data_url, str) and init_image_data_url.strip() else None
+    init_image_path = payload.get("initImagePath")
+    init_image_path = init_image_path.strip() if isinstance(init_image_path, str) and init_image_path.strip() else None
+    denoising_strength = payload.get("denoisingStrength")
+    denoise_val: float | None = float(denoising_strength) if isinstance(denoising_strength, (int, float)) else None
+    if denoise_val is not None:
+        denoise_val = max(0.05, min(0.95, denoise_val))
 
     preset = payload.get("preset")
     preset_val = _normalize_image_preset(preset) if isinstance(preset, str) and preset.strip() else None
@@ -4301,6 +4618,9 @@ def image_generate_stream(request):
         model=model,
         prompt=prompt,
         negative_prompt=negative_prompt,
+        init_image_data_url=init_image_data_url,
+        init_image_path=init_image_path,
+        denoising_strength=denoise_val,
         seed=seed_val,
         num_images=n,
         steps=steps_val,

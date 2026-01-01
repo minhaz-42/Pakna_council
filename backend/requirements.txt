@@ -3,6 +3,7 @@ pytest>=7.4.0
 sympy>=1.12
 requests>=2.31.0
 pillow>=10.0.0
+pillow-heif>=0.18.0
 
 # Optional: model weight download helper scripts
 huggingface_hub>=0.20.0

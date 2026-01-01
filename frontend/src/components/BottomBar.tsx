@@ -3,6 +3,7 @@ import { useCouncilStore } from "../store/councilStore";
 import type { CouncilMode } from "../types";
 import { defaultImageModels, useImageStore } from "../stores/imageStore";
 import { useCameraStore } from "../stores/cameraStore";
+import { uploadVisionImage } from "../services/vision";
 
 const modes: Array<{ id: CouncilMode; label: string }> = [
   { id: "council", label: "Council" },
@@ -52,6 +53,7 @@ export function BottomBar() {
   // `imageMode` and `toggleImageMode` are provided by the store for backward compatibility
   const [text, setText] = useState("");
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
+  const [imageFile, setImageFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [voiceOn, setVoiceOn] = useState(false);
@@ -405,8 +407,25 @@ export function BottomBar() {
 
   const submitComposer = () => {
     if (mediaMode === "image") {
-      void generateImage(text);
+      void (async () => {
+        try {
+          let initImagePath: string | undefined;
+          if (imageFile) {
+            const up = await uploadVisionImage(imageFile);
+            initImagePath = up.image_path;
+          }
+          await generateImage(text, {
+            previewImageDataUrl: imageDataUrl ?? undefined,
+            initImagePath,
+          });
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          setErrorMessage(msg || "Upload failed");
+        }
+      })();
       setText("");
+      setImageDataUrl(null);
+      setImageFile(null);
       return;
     }
     if (mediaMode === "video") {
@@ -414,9 +433,12 @@ export function BottomBar() {
       setText("");
       return;
     }
+    // Chat mode: keep the existing behavior (data URL) for now.
+    // (If needed, we can later convert council vision to use imagePath too.)
     sendUserMessage(text, imageDataUrl ?? undefined);
     setText("");
     setImageDataUrl(null);
+    setImageFile(null);
   };
 
   const lastUserText = useMemo(() => {
@@ -698,6 +720,7 @@ export function BottomBar() {
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (!file) return;
+              setImageFile(file);
               const reader = new FileReader();
               reader.onload = () => {
                 const result = typeof reader.result === "string" ? reader.result : null;
@@ -959,6 +982,18 @@ export function BottomBar() {
                   <path strokeLinecap="round" strokeLinejoin="round" d="M21 12.5l-8.5 8.5a5 5 0 01-7.07-7.07l9.19-9.19a3.5 3.5 0 114.95 4.95L9.5 18.72a2 2 0 11-2.83-2.83L15 7.56" />
                 </svg>
               </button>
+            ) : mediaMode === "image" ? (
+              <button
+                type="button"
+                aria-label="Attach"
+                title="Attach an image to modify"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-council-border text-council-muted hover:text-council-text transition-colors"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4" aria-hidden="true">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M21 12.5l-8.5 8.5a5 5 0 01-7.07-7.07l9.19-9.19a3.5 3.5 0 114.95 4.95L9.5 18.72a2 2 0 11-2.83-2.83L15 7.56" />
+                </svg>
+              </button>
             ) : null}
           </div>
 
@@ -1009,7 +1044,7 @@ export function BottomBar() {
                   </div>
         </form>
 
-        {mediaMode === "off" && imageDataUrl ? (
+        {(mediaMode === "off" || mediaMode === "image") && imageDataUrl ? (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-council-border bg-black/20 px-3 py-2">
             <div className="flex items-center gap-3">
               <img

@@ -73,7 +73,15 @@ type ImageState = {
   setSelectedModelTag: (tag: string) => void;
   setPreset: (preset: "fast" | "quality") => void;
   togglePreset: () => void;
-  generateImage: (prompt: string) => Promise<void>;
+  generateImage: (
+    prompt: string,
+    opts?: {
+      previewImageDataUrl?: string;
+      initImageDataUrl?: string;
+      initImagePath?: string;
+      denoisingStrength?: number;
+    }
+  ) => Promise<void>;
 };
 
 export const useImageStore = create<ImageState>((set, get) => ({
@@ -97,12 +105,17 @@ export const useImageStore = create<ImageState>((set, get) => ({
   setPreset: (preset) => set({ preset }),
   togglePreset: () => set((s) => ({ preset: s.preset === "quality" ? "fast" : "quality" })),
 
-  generateImage: async (rawPrompt) => {
+  generateImage: async (rawPrompt, opts) => {
     const prompt = (rawPrompt || "").trim();
     if (!prompt) {
       set({ error: "Prompt is required", progressText: null });
       return;
     }
+
+    const previewImg = (opts?.previewImageDataUrl || "").trim();
+    const initImg = (opts?.initImageDataUrl || "").trim();
+    const initPath = (opts?.initImagePath || "").trim();
+    const hasInit = Boolean(initImg || initPath);
 
     const council = useCouncilStore.getState();
     const sessionId = council.activeSessionId;
@@ -115,6 +128,7 @@ export const useImageStore = create<ImageState>((set, get) => ({
       role: "user",
       createdAtIso: nowIso(),
       text: prompt,
+      ...(previewImg ? { imageDataUrl: previewImg, contentType: "image" as const } : {}),
     };
 
     const imageMessageId = uid("img");
@@ -124,7 +138,7 @@ export const useImageStore = create<ImageState>((set, get) => ({
       role: "model",
       modelId: "image_gen",
       createdAtIso: nowIso(),
-      text: `Generating image with ${modelTag}…`,
+      text: hasInit ? `Modifying image with ${modelTag}…` : `Generating image with ${modelTag}…`,
       contentType: "image",
     };
 
@@ -165,14 +179,17 @@ export const useImageStore = create<ImageState>((set, get) => ({
 
       updatePlaceholder({
         text: councilMode
-          ? `Generating image with ${modelTag}…\n(Using council-refined prompt)`
-          : `Generating image with ${modelTag}…`,
+          ? `${hasInit ? "Modifying" : "Generating"} image with ${modelTag}…\n(Using council-refined prompt)`
+          : `${hasInit ? "Modifying" : "Generating"} image with ${modelTag}…`,
       });
-      set({ progressText: "Starting image generation…" });
+      set({ progressText: hasInit ? "Starting image modification…" : "Starting image generation…" });
 
       const req: ImageGenerateStartRequest = {
         model: modelTag,
         prompt: finalPrompt,
+        ...(initImg ? { initImageDataUrl: initImg } : {}),
+        ...(initPath ? { initImagePath: initPath } : {}),
+        ...(typeof opts?.denoisingStrength === "number" ? { denoisingStrength: opts.denoisingStrength } : {}),
         preset,
         timeoutMs: 600_000,
       };
