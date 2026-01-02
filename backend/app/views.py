@@ -554,7 +554,9 @@ def _maybe_autostart_a1111() -> dict:
             # A1111's webui.sh will refuse to create its own venv if VIRTUAL_ENV is set,
             # and that can force it onto an incompatible Python.
             child_env = dict(os.environ)
-            for k in ["VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH"]:
+            # Also drop COMMANDLINE_ARGS; otherwise user shell flags can leak into the
+            # A1111 launch and cause confusing device/backend issues.
+            for k in ["VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH", "COMMANDLINE_ARGS"]:
                 child_env.pop(k, None)
 
             # Prefer a known-compatible Python if available. webui.sh defaults to python3.10
@@ -1096,7 +1098,14 @@ def _classify_url_error(exc: Exception) -> dict:
     if isinstance(exc, TimeoutError):
         return {"kind": "timeout", "message": "Timed out", "details": str(exc)}
 
-    return {"kind": "error", "message": "Error", "details": str(exc)}
+    # Generic exception: prefer the exception text as the message so clients don't
+    # get an unhelpful literal "Error".
+    msg = str(exc).strip()
+    message = msg if msg else "Error"
+    # Avoid repeating a tautological message.
+    if message.lower() in {"error", "exception"} and msg:
+        message = msg
+    return {"kind": "error", "message": message[:200] if isinstance(message, str) else "Error", "details": msg}
 
 
 def _a1111_health_check(timeout_s: float = 2.5) -> dict:
@@ -1555,7 +1564,11 @@ def _start_image_generation_thread(
             raise RuntimeError(f"Unsupported image model: {model}")
         except Exception as exc:
             info = _classify_url_error(exc)
-            err = info.get("message") or "Image generation failed"
+            details_txt = (info.get("details") or "")
+            err = (info.get("message") or "").strip() or "Image generation failed"
+            # If the normalized message is still generic, surface the details instead.
+            if err.lower() in {"error", "image generation failed"} and details_txt.strip():
+                err = details_txt.strip().splitlines()[0][:200]
             hint = None
             if info.get("kind") in {"connection_refused", "unreachable", "timeout"} and _image_model_uses_a1111(model):
                 hint = f"Start Automatic1111 with API enabled (webui --api) and ensure it's reachable on {A1111_BASE_URL}"
@@ -1564,7 +1577,7 @@ def _start_image_generation_thread(
                 {
                     "model": model,
                     "error": err,
-                    "details": (info.get("details") or "")[:2000],
+                    "details": details_txt[:2000],
                     **({"hint": hint} if hint else {}),
                 },
             )

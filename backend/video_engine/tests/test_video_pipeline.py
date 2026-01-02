@@ -1,4 +1,5 @@
 import json
+import os
 from django.test import TestCase
 
 from video_engine.models import VideoJob
@@ -7,6 +8,7 @@ from video_engine import tasks
 
 class VideoPipelineTest(TestCase):
     def test_pipeline_flow(self):
+        os.environ.setdefault("RUNPOD_API_KEY", "test-key")
         job = VideoJob.objects.create(prompt="A cat skateboarding across a sunny plaza", backend="runpod")
 
         events = []
@@ -51,8 +53,13 @@ class VideoPipelineTest(TestCase):
 
         tasks.RunPodAdapter = lambda api_key=None: DummyAdapter()
 
-        # Execute task synchronously by calling the task's run method
-        tasks.video_pipeline.run(None, str(job.id))
+        # Execute task synchronously.
+        # - With Celery installed, `video_pipeline` is a Task and `.run` is bound (expects only job_id).
+        # - Without Celery, `video_pipeline` is a plain function defined with bind=True signature (self, job_id).
+        if hasattr(tasks.video_pipeline, "run"):
+            tasks.video_pipeline.run(str(job.id))
+        else:
+            tasks.video_pipeline(None, str(job.id))
 
         job.refresh_from_db()
         self.assertEqual(job.status, "complete")
