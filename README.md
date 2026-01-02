@@ -1,262 +1,406 @@
+
 # Pakna Council
 
-Pakna Council is a web-based multi-model "AI Council" that runs local models via Ollama. Get diverse perspectives from multiple AI models working together to solve problems.
+Pakna Council is a local-first, multi-model “AI Council” web app. It runs one or more LLMs via Ollama and provides:
 
-## Features
+- Parallel model responses (“council members”)
+- A synthesized final answer
+- Token-by-token streaming (Server-Sent Events / SSE)
+- Specialized Math Council with verification
+- Optional vision workflows (image + video analysis)
+- Optional image generation (Automatic1111 or OpenAI-compatible image backends)
+- Video generation jobs with streaming progress
+- Optional RAG directory indexing
 
-- **Multi-Model Council**: Run multiple AI models in parallel and synthesize their answers
-- **Real-time Streaming**: Token-by-token streaming responses like ChatGPT (SSE)
-- **Dual Council Types**: 
-  - **General Council**: For general questions and discussions
-  - **Math Council**: Specialized for math and coding problems
-- **Vision Support**: Image upload + live webcam capture with motion detection (requires vision model)
-- **Video Generation**: Generate AI videos from text prompts with streaming progress
-- **Image Generation**: Stable Diffusion via local Automatic1111 server (SSE progress)
-- **RAG Directory Indexing**: Optional document indexing for context-aware responses
+This repository contains both the Django backend and the React frontend.
 
-## Tech Stack
+## Tech stack
 
-- **Backend**: Django (REST API + SSE streaming)
-- **Frontend**: Vite + React + TypeScript + Zustand
-- **Local Inference**: Ollama (HTTP API)
-- **Optional Image Backend**: Automatic1111 Stable Diffusion Web UI
+- Backend: Django + Django REST Framework + SimpleJWT
+- Frontend: Vite + React + TypeScript + Zustand
+- Local inference: Ollama (HTTP)
+- Background jobs (optional): Celery + Redis
+- Optional image generation: Automatic1111 Stable Diffusion Web UI (or OpenAI Images compatible endpoints)
 
-## Project Structure
+## Repo layout
 
 ```
-pakna_council/
-├── backend/                 # Django backend
-│   ├── app/                # Main application
-│   │   ├── views.py       # API endpoints
-│   │   ├── models.py      # Database models
-│   │   └── math_council_config.py  # Math council configuration
-│   ├── pakna_council_backend/  # Django project settings
-│   └── requirements.txt   # Python dependencies
-├── frontend/              # React frontend
+.
+├── backend/                     # Django project
+│   ├── app/                     # Main API + SSE endpoints
+│   ├── pakna_council_backend/    # Django settings/urls/asgi
+│   ├── video_engine/            # Video generation job engine + SSE
+│   ├── tests/                   # Backend pytest tests
+│   └── requirements.txt
+├── frontend/                    # Vite + React SPA
 │   ├── src/
-│   │   ├── components/   # React components
-│   │   ├── store/        # Zustand state management
-│   │   └── services/     # API services
-│   └── dist/             # Production build (served by Django)
-├── models/ollama/        # Ollama model definitions
-├── scripts/              # Utility scripts
-└── docs/                 # Documentation
+│   └── package.json
+├── docker-compose.yml           # Redis + optional Celery worker + Django dev web
+├── manage.py                    # Wrapper for backend/manage.py
+├── scripts/                     # Helper scripts (e.g. pull Ollama models)
+└── docs/                        # Additional documentation
 ```
 
-## Prerequisites
+## Quick start (local dev)
 
-- **Python 3.11+**
-- **Node.js 18+**
-- **Ollama** installed and running
+### 0) Prerequisites
 
-### Install Ollama (macOS)
+- Python 3.11+
+- Node.js 18+
+- Ollama installed and running
+
+Note: on some macOS setups, use `python3` instead of `python`.
+
+On macOS:
 
 ```bash
 brew install ollama
 brew services start ollama
 ```
 
-### Optional: Automatic1111 for Image Generation
+### 1) Backend (Django)
 
-Install and run with `--api` flag enabled.
-
-## Quick Start
-
-### 1. Clone and Setup Backend
+From repo root:
 
 ```bash
-# Create virtual environment
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
-# Install dependencies
-pip install -r backend/requirements.txt
-
-# Run migrations
-python manage.py migrate
-
-# Start Django server
-python manage.py runserver
-```
-
-Backend runs at: `http://127.0.0.1:8000/`
-
-### 2. Build Frontend
-
-```bash
-# Install dependencies
-npm --prefix frontend install
-
-# Build for production
-npm --prefix frontend run build
-```
-
-The Django backend will serve the built app from `frontend/dist`.
-
-### 3. Pull Ollama Models
-
-#### For General Council:
-```bash
-./scripts/pull_ollama_models.sh
-```
-
-This pulls:
-# Pakna Council
-
-Pakna Council is a local-first, multi-model "AI Council" that runs one or more LLMs (via Ollama) to provide parallel perspectives and a synthesized response. The project combines streaming token outputs (SSE), vision inputs, optional image generation, and RAG indexing to create context-aware, interactive sessions.
-
---
-
-## Highlights
-
-- Multi-model deliberation and synthesis
-- Token-level streaming responses (SSE)
-- Math Council: reproducible math reasoning + verification
-- Vision features: image uploads & live camera motion prompts (vision-capable models required)
-- Optional local image generation via Automatic1111 (SSE progress events)
-- RAG: local document indexing for improved context
-
---
-
-## Table of contents
-1. [Quick start](#quick-start)
-2. [Architecture overview](#architecture-overview)
-3. [Configuration & env vars](#configuration--env-vars)
-4. [API reference (high level)](#api-reference-high-level)
-5. [Streaming (SSE) details](#streaming-sse-details)
-6. [Auth & security notes](#auth--security-notes)
-7. [Development & testing](#development--testing)
-8. [Troubleshooting](#troubleshooting)
-9. [Contributing & checklist](#contributing--checklist)
-
---
-
-## Quick start
-
-Prereqs: Python 3.11+, Node.js 18+, Ollama installed and running. Optional: Automatic1111 for image generation.
-
-Backend (from repo root):
-
-```bash
-# create & activate venv
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 
-# install python deps
 pip install -r backend/requirements.txt
 
-# apply migrations
-cd backend
-python manage.py migrate
-
-# run dev server (default 127.0.0.1:8000)
-python manage.py runserver
+python3 manage.py migrate
+python3 manage.py runserver
 ```
 
-Frontend (dev):
+Backend: http://127.0.0.1:8000/
+
+Notes:
+
+- `python manage.py ...` works from the repo root (it delegates to `backend/manage.py`).
+- Media files (uploads/outputs) are stored under `backend/media/` in development.
+
+### 2) Frontend (Vite)
 
 ```bash
 npm --prefix frontend install
-npm --prefix frontend run dev    # http://127.0.0.1:5173
+npm --prefix frontend run dev
 ```
 
-Frontend (build):
+Frontend: http://127.0.0.1:5173/
 
-```bash
-npm --prefix frontend run build
-# built assets are placed in frontend/dist and served by Django when configured
-```
+The dev server proxies `/api/*` to the backend (see `frontend/vite.config.js`).
 
-Pull recommended Ollama models (helper script included):
+### 3) Pull a starter set of Ollama models
 
 ```bash
 ./scripts/pull_ollama_models.sh
-# or pull specific models, e.g.:
-ollama pull mathstral:7b
-ollama pull qwen2.5-coder:7b
-ollama pull llava:7b  # vision model
 ```
 
---
+That script pulls small default models. You can also pull your own, e.g.:
 
-## Architecture overview
+```bash
+ollama pull qwen2.5:7b
+ollama pull qwen2.5-coder:7b
+ollama pull llava:7b      # vision-capable model
+```
 
-- Backend: Django app under `backend/` exposing JSON APIs and StreamingHttpResponse-based SSE endpoints. Key code: `backend/app/views.py`, `backend/app/models.py`.
-- Frontend: React + Vite app under `frontend/` using Zustand for state at `frontend/src/store/councilStore.ts` and service wrappers under `frontend/src/services/`.
-- Local model runtime: Ollama (default `http://127.0.0.1:11434`). Optional Automatic1111 for image generation (`PAKNA_IMAGE_GEN_BACKEND=a1111`).
+## Quick start (Docker)
 
---
+`docker-compose.yml` provides:
 
-## Configuration & env vars
+- `redis` (required for Celery + SSE pubsub in some job flows)
+- `celery_worker` (optional background worker)
+- `web` (optional Django dev server container)
 
-Notable environment variables used by the backend (defaults and more are implemented in `backend/app/views.py` and `backend/app/math_council_config.py`):
+From repo root:
 
-- `PAKNA_MATH_COUNCIL_MODELS` — JSON array or comma-separated model tags used by Math Council
-- `PAKNA_MATH_COUNCIL_FINAL_MODEL` — optional final model used for deep reasoning
-- `PAKNA_IMAGE_GEN_BACKEND` — `a1111` or `disabled` (default: `a1111`)
-- `PAKNA_A1111_BASE_URL` — Automatic1111 URL (default: `http://127.0.0.1:7860`)
-- `PAKNA_A1111_AUTOSTART` — enable autostart for A1111 when available
-- `PAKNA_NUM_PREDICT*` — token budgets (see `backend/app/views.py` for names and defaults)
+```bash
+docker compose up
+```
 
-Also check `backend/pakna_council_backend/settings.py` for RAG allowlist defaults and JWT token lifetimes (`SIMPLE_JWT`).
+Notes:
 
---
+- Ollama still runs on your host machine by default. If you want Docker containers to reach Ollama, you may need to adjust networking (simplest: keep running backend locally when using Ollama).
+- The compose file accepts `RUNPOD_API_URL` / `RUNPOD_API_KEY` for the video engine’s Runpod adapter.
 
-## API Reference (high level)
+## Core features
 
-Auth
-- `POST /api/auth/register/` — register, returns `access` and `refresh`
-- `POST /api/auth/login/` — login, returns tokens
-- `POST /api/auth/logout/` — logout (client discards tokens)
-- `GET /api/auth/me/` — validate token and return profile
-- `PUT /api/auth/profile/` — update profile fields
+### Multi-model Council + streaming
 
-Sessions & messages
-- `GET /api/db/sessions/` — list user sessions
-- `POST /api/db/sessions/` — create a session
-- `GET /api/db/sessions/<id>/messages/` — list messages for a session (user-scoped)
+The backend exposes non-streaming and streaming endpoints. Streaming uses SSE.
 
-Streaming & chat
-- `POST /api/chat/stream/start/` — create a `StreamRequest` (returns `id`)
-- `GET /api/chat/stream/?id=<id>` — SSE stream that emits `start`, `token`, `end` events
-- `POST /api/council/stream/start/` and `GET /api/council/stream/?id=<id>` — multi-model council runs
+### Math Council
 
-Image generation & vision
-- `POST /api/image/generate/start/` — start image generation (returns id)
-- `GET /api/image/generate/stream/?id=<id>` — SSE progress/events for images
-- Vision endpoints accept image data URLs and return metadata/summary
-- `POST /api/vision/analyze/start/` — start vision analysis job from uploaded video or webcam
-- `GET /api/vision/analyze/status/` — check status of vision analysis job
-- `GET /api/vision/analyze/stream/` — SSE stream for vision analysis progress events
+Math Council is a specialized council flow with configurable model lists and an optional “deep reasoning” final synthesizer.
 
-Video generation
-- `POST /api/video/start/` — start video generation from text prompt
-- `GET /api/video/stream/?id=<id>` — SSE stream for video generation progress
-- `GET /api/video/status/?id=<id>` — check video generation status
+### Vision
 
-RAG
-- `POST /api/rag/index/` — index a directory for retrieval-augmented responses (server enforces allowlist)
+There are two “vision” concepts in this repo:
 
-For full request/response examples, see `backend/app/views.py` and the frontend service wrappers in `frontend/src/services/`.
+1) Vision for LLMs (image upload + “vision reasoning” via Ollama vision models)
+2) Vision pipeline (video analysis + optional annotated output video)
 
---
+The video analysis pipeline is optional. If CV dependencies are missing, the vision analysis endpoints return a 503 with an install hint.
 
-## Streaming (SSE) details
+### Image generation
 
-Typical flow:
+Image generation supports:
 
-1. Client `POST /.../stream/start/` with prompt and options → server creates `StreamRequest` record and returns `id`.
-2. Client opens an `EventSource` to `/.../stream/?id=<id>`.
-3. Server streams events: `start` (model/run meta), repeated `token` events for chunks, and `end` with final status/metrics.
+- Automatic1111 (local Stable Diffusion web UI)
+- OpenAI Images API compatible services (configured via env vars)
 
-Important: `EventSource` cannot set custom headers (e.g., Authorization). The project uses the `stream/start` pattern (an authenticated POST that returns an id) so the SSE connection can be authorized server-side by id. Alternatively, use secure cookies in production.
+### Video generation jobs
 
---
+The `video_engine` app implements job creation + streaming progress via SSE. Jobs can run:
 
-## Auth & security notes
+- In a background thread (default)
+- Or via Celery (when enabled)
 
-- Development: frontend persists tokens in `localStorage` under key `pakna-auth` and calls `GET /api/auth/me/` on init (see `frontend/src/store/councilStore.ts`).
-- Production recommendations: prefer httpOnly cookies for tokens or short-lived access tokens with refresh rotation and server-side revocation/blacklisting.
+## API endpoints (high level)
+
+All endpoints are served from the Django backend.
+
+### Auth (JWT)
+
+- `POST /api/auth/register/`
+- `POST /api/auth/login/`
+- `POST /api/auth/logout/`
+- `GET /api/auth/me/`
+- `PUT /api/auth/profile/`
+
+By default, Django REST Framework is configured with `IsAuthenticated` as the default permission class. Auth endpoints are public; most others require a Bearer token.
+
+### Chat + Council (text)
+
+- `POST /api/chat/` (non-stream)
+- `POST /api/chat/stream/start/` → returns `id`
+- `GET /api/chat/stream/?id=...` (SSE)
+
+- `POST /api/council/` (non-stream)
+- `POST /api/council/stream/start/` → returns `id`
+- `GET /api/council/stream/?id=...` (SSE)
+
+### Math Council
+
+- `GET /api/math-council/models/` (server view of configured models)
+- `POST /api/math-council/stream/start/` → returns `id`
+- `GET /api/math-council/stream/?id=...` (SSE)
+
+### RAG
+
+- `POST /api/rag/index/` (directory indexing; server enforces an allowlist)
+
+### Vision (LLM vision)
+
+- `POST /api/vision/upload/`
+- `POST /api/vision/reasoning/start/` → returns `id`
+- `GET /api/vision/stream/?id=...` (SSE)
+
+### Vision pipeline (video analysis)
+
+- `POST /api/vision/analyze/start/` (multipart upload)
+- `GET /api/vision/analyze/status/?job_id=...` (SSE)
+- `GET /api/vision/analyze/result/?job_id=...`
+
+### Video engine
+
+Mounted under `/api/video/`:
+
+- `POST /api/video/start/` → returns `job_id`
+- `GET /api/video/stream/?id=...` (SSE)
+- `GET /api/video/status/?id=...`
+- `GET /api/video/stream_async/?id=...` (alt async streaming)
+
+## SSE streaming pattern (important)
+
+Most streaming flows use a two-step pattern:
+
+1) Authenticated `POST .../stream/start/` creates a server-side request record and returns an `id`.
+2) Client opens `EventSource` to `GET .../stream/?id=...`.
+
+This avoids the browser limitation that `EventSource` cannot set custom headers (like `Authorization`).
+
+## Configuration
+
+### Django settings (development defaults)
+
+Development settings live in `backend/pakna_council_backend/settings.py`. Notable defaults:
+
+- SQLite DB at `backend/db.sqlite3`
+- Media files under `backend/media/`
+- Upload limits increased to 50MB for vision/image payloads
+- RAG allowlist (`RAG_ALLOWED_ROOTS`) includes the repo root and `~/Desktop` by default
+
+### Environment variables
+
+This is a practical list of env vars used by the codebase.
+
+#### Ollama + startup diagnostics
+
+- `PAKNA_STARTUP_DIAGNOSTICS` (default `1`) – print startup checks
+- `PAKNA_OLLAMA_STARTUP_TIMEOUT_S` (default `6`)
+- `PAKNA_OLLAMA_STARTUP_RETRIES` (default `3`)
+
+The main backend currently targets Ollama at `http://127.0.0.1:11434` (see `backend/app/views.py`).
+
+#### Token budgets (Ollama num_predict)
+
+- `PAKNA_NUM_PREDICT` (default `4096`)
+- `PAKNA_NUM_PREDICT_ANSWER`
+- `PAKNA_NUM_PREDICT_CRITIQUE`
+- `PAKNA_NUM_PREDICT_FINAL`
+- `PAKNA_NUM_PREDICT_COMPRESS` (default `256`, max `2048`)
+
+#### Math Council model configuration
+
+- `PAKNA_MATH_COUNCIL_MODELS` – JSON array or comma-separated list of model tags
+- `PAKNA_MATH_COUNCIL_FINAL_MODEL` – optional final synthesizer model
+
+Optional deep reasoning synthesizer:
+
+- `PAKNA_MATH_COUNCIL_DEVSTRAL` – model tag for the deep reasoning step
+- `PAKNA_DEVSTRAL_NUM_PREDICT`
+- `PAKNA_DEVSTRAL_TIMEOUT_SECONDS` (default `180`)
+- `PAKNA_FINAL_TIMEOUT_SECONDS` (default `120`, set `0` to disable)
+- `PAKNA_DEVSTRAL_MIN_FREE_MEM_MB` (default `2800`)
+
+#### Image generation backends
+
+- `PAKNA_IMAGE_GEN_BACKEND` (default `a1111`, options `a1111|disabled`)
+
+Automatic1111:
+
+- `PAKNA_A1111_BASE_URL` (default `http://127.0.0.1:7860`)
+- `PAKNA_A1111_AUTOSTART` (set `1` to allow backend to try launching A1111)
+- `PAKNA_A1111_WEBUI_DIR` (path to your `stable-diffusion-webui` folder)
+- `PAKNA_A1111_START_ARGS` (default `--api`)
+- `PAKNA_A1111_START_WAIT_S` (default `30`)
+- `PAKNA_A1111_LOG_FILE`
+- `PAKNA_A1111_PYTHON_CMD` (override python executable)
+
+OpenAI Images API compatible endpoints:
+
+- `PAKNA_Z_IMAGE_TURBO_URL` / `PAKNA_Z_IMAGE_TURBO_API_KEY`
+- `PAKNA_OVIS_IMAGE_7B_URL` / `PAKNA_OVIS_IMAGE_7B_API_KEY`
+
+Image prompt compression (uses Ollama):
+
+- `PAKNA_IMAGE_PROMPT_COMPRESS` (default enabled)
+- `PAKNA_IMAGE_PROMPT_COMPRESS_MODEL` (default `tinyllama:1.1b`)
+
+Other:
+
+- `PAKNA_IMAGE_MODEL_MAP` – JSON mapping of “logical” SD model ids → checkpoint filenames
+- `PAKNA_IMAGE_COUNCIL_SD_MODEL` (default `stable-diffusion:xl`)
+- `PAKNA_IMAGE_COUNCIL_JUDGE_MODEL` (optional vision judge model)
+
+#### Video engine
+
+General:
+
+- `VIDEO_BACKEND` (default varies; commonly `frames` or `runpod`)
+- `VIDEO_USE_CELERY` (default `false`)
+
+If using the `frames` backend with A1111 integration:
+
+- `VIDEO_FRAMES_REQUIRE_A1111`
+- `VIDEO_FRAMES_DISABLE_A1111`
+
+If using the `runpod` backend:
+
+- `RUNPOD_API_URL` (submit endpoint)
+- `RUNPOD_STATUS_URL` (status polling base)
+- `RUNPOD_API_KEY`
+
+Simulator:
+
+- `PAKNA_SIMULATOR_VIDEO_URL` (sample URL for local simulation)
+
+Ollama (video engine module):
+
+- `OLLAMA_URL` (default `http://localhost:11434/api/generate`)
+
+#### Redis/Celery
+
+- `REDIS_URL` (default `redis://localhost:6379/0`)
+- `CELERY_BROKER_URL` (defaults to `REDIS_URL`)
+- `CELERY_RESULT_BACKEND` (defaults to `REDIS_URL`)
+
+## Enabling the video analysis pipeline (optional)
+
+The video analysis endpoints are registered regardless, but the heavy CV dependencies are optional.
+
+Install the CV stack (in your venv):
+
+```bash
+pip install opencv-python ultralytics torch torchvision numpy
+```
+
+If you don’t want vision features, you can skip that install. The endpoints will return a 503 with a helpful message.
+
+## Production build (serve SPA from Django)
+
+Build the frontend:
+
+```bash
+npm --prefix frontend run build
+```
+
+Django serves the SPA and asset routes via the catch-all routes in `backend/app/urls.py`. For a real deployment you’ll typically also run:
+
+```bash
+python3 manage.py collectstatic
+```
+
+## Tests
+
+Backend tests (pytest):
+
+```bash
+cd backend
+pytest -q
+```
+
+Vision tests may be skipped automatically if optional dependencies are not installed.
+
+Frontend tests (Playwright):
+
+```bash
+npm --prefix frontend run test:e2e
+```
+
+## Troubleshooting
+
+### Ollama unreachable / no models
+
+- Start Ollama: `brew services start ollama` (macOS) or `ollama serve`
+- Verify it’s reachable: open http://127.0.0.1:11434/api/tags
+- Pull a model: `ollama pull <model>`
+
+### SSE doesn’t authenticate
+
+Make sure you’re using the `.../stream/start/` + `.../stream/?id=...` pattern. Browsers can’t set `Authorization` headers on `EventSource`.
+
+### Vision analyze endpoints return 503
+
+Install optional dependencies:
+
+```bash
+pip install opencv-python ultralytics torch torchvision numpy
+```
+
+### Celery worker isn’t processing jobs
+
+- Ensure Redis is running and `REDIS_URL` points to it
+- Start a worker (local): `celery -A pakna_council_backend worker -l info` (run from `backend/`)
+
+## Further docs
+
+- `docs/VISION_QUICK_START.md`
+- `docs/VISION_PIPELINE.md`
+- `docs/DEPLOYMENT_CHECKLIST.md`
+- `docs/IMPLEMENTATION_SUMMARY.md`
+- `docs/ui-architecture.md`
 
 --
 
