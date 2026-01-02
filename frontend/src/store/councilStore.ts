@@ -269,7 +269,10 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
             const res = await fetch('/api/auth/me/', { headers: { Authorization: `Bearer ${parsed.access}` } });
             if (res.ok) {
               const payload = await res.json();
-              set({ user: { id: payload.id, username: payload.username } });
+              set((s) => ({
+                user: { id: payload.id, username: payload.username },
+                view: (s.view === "landing" || s.view === "login" || s.view === "register") ? "chat" : s.view,
+              }));
             } else {
               set({ authToken: null, refreshToken: null, isAuthenticated: false, user: null });
               localStorage.removeItem('pakna-auth');
@@ -2240,8 +2243,9 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
     }),
     {
       name: "pakna-council-store",
-      // Persist RAG state, plus the authenticated user and UI view so
-      // a logged-in user remains on the chat page after a full reload.
+      // Persist RAG state and UI view. Do NOT persist `user` because it is
+      // derived from the currently valid auth token via /api/auth/me and can
+      // otherwise get out of sync (e.g., refresh showing a stale user).
       partialize: (state: CouncilState) =>
         ({
           rag: {
@@ -2249,22 +2253,16 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
             directoryPath: state.rag.directoryPath,
             indexedFiles: state.rag.indexedFiles,
           },
-          user: state.user,
           view: state.view,
         }) as any,
       merge: (persistedState: any, currentState: CouncilState) => {
         const persistedRag = persistedState?.rag as Partial<RAGState> | undefined;
-        const persistedUser = persistedState?.user as typeof currentState.user | undefined;
         const persistedView = persistedState?.view as typeof currentState.view | undefined;
 
-        // If we restored a user but no explicit view, default to 'chat'. This
-        // keeps the user on the chat page after rehydration instead of falling
-        // back to the landing page.
-        const resolvedView = persistedView ?? (persistedUser ? "chat" : currentState.view);
+        const resolvedView = persistedView ?? currentState.view;
 
         return {
           ...currentState,
-          user: persistedUser ?? currentState.user,
           view: resolvedView,
           rag: {
             ...currentState.rag,
@@ -2273,6 +2271,21 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
             error: null,
           },
         };
+      },
+      onRehydrateStorage: () => (state) => {
+        try {
+          state?.setHasHydrated(true);
+        } catch {
+          // ignore
+        }
+        // Run auth initialization after rehydration to avoid races where
+        // rehydration overwrites the freshly-fetched /me user.
+        try {
+          const init = state?.initAuth;
+          if (init) void init();
+        } catch {
+          // ignore
+        }
       },
     } as any
   )

@@ -9,37 +9,13 @@ function Root() {
   const setHasHydrated = useCouncilStore((s) => s.setHasHydrated);
 
   useEffect(() => {
-    const key = "pakna-council-store";
-    const check = () => {
-      try {
-        if (localStorage.getItem(key)) {
-          setHasHydrated(true);
-          return true;
-        }
-      } catch {
-        // ignore
-      }
-      return false;
-    };
-
-    if (check()) return;
-    const id = setInterval(() => {
-      if (check()) clearInterval(id);
-    }, 200);
-    return () => clearInterval(id);
+    // `hasHydrated` is set via Zustand persist rehydration.
+    // Keep a tiny fallback for environments where storage access is blocked.
+    const id = setTimeout(() => setHasHydrated(true), 500);
+    return () => clearTimeout(id);
   }, [setHasHydrated]);
 
-  // Initialize auth from persisted storage (if any)
-  useEffect(() => {
-    // Call initAuth without hooks to avoid requiring components to call it.
-    // It's safe to call even if it does network IO.
-    try {
-      const init = useCouncilStore.getState().initAuth;
-      if (init) void init();
-    } catch (e) {
-      // ignore
-    }
-  }, []);
+  // Auth init is triggered after store rehydration (see persist config).
 
   return <App />;
 }
