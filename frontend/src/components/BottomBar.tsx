@@ -41,14 +41,37 @@ export function BottomBar() {
     progressText: imageProgressText,
     error: imageError,
     generateImage,
-  mediaMode,
-  setMediaMode,
-  toggleMediaMode,
-  videoGenerating,
-  videoProgressText,
-  videoError,
-  generateVideo,
+    mediaMode,
+    setMediaMode,
+    toggleMediaMode,
+    videoGenerating,
+    videoProgressText,
+    videoError,
+    generateVideo,
   } = useImageStore();
+
+  // Defensive helper: set view safely using the internal store if the import is undefined
+  function safeSetView(v: string) {
+    try {
+      // Prefer the local imported store when available, otherwise fall back to the global
+      // store reference (set by `frontend/src/store/councilStore.ts` as `window.__PAKNA_STORE__`).
+      const s: any = (globalThis as any).__PAKNA_STORE__ ?? (typeof useCouncilStore !== "undefined" ? useCouncilStore : null);
+      if (!s) {
+        // helpful debug message when store isn't available in this execution context
+        // eslint-disable-next-line no-console
+        console.warn('[Pakna][safeSetView] store not found');
+        return;
+      }
+      const state = typeof s.getState === "function" ? s.getState() : s;
+      if (typeof state?.setView === "function") {
+        state.setView(v);
+      }
+    } catch (e) {
+      // don't let UI clicks crash if store is temporarily unavailable
+      // eslint-disable-next-line no-console
+      console.error('[Pakna][safeSetView] failed to set view', e);
+    }
+  }
 
   // `imageMode` and `toggleImageMode` are provided by the store for backward compatibility
   const [text, setText] = useState("");
@@ -735,7 +758,7 @@ export function BottomBar() {
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               className="rounded-md border border-council-border px-2 py-1 text-[11px] text-council-muted hover:text-council-text"
-              onClick={() => useCouncilStore.getState().setView("vision")}
+              onClick={() => safeSetView("vision")}
               type="button"
             >
               Vision
@@ -865,6 +888,13 @@ export function BottomBar() {
               type="button"
             >
               Regenerate
+            </button>
+            <button
+              className="rounded-md border border-council-border px-2 py-1 text-[11px] text-council-muted hover:text-council-text"
+              type="button"
+              onClick={() => safeSetView("vlm")}
+            >
+              VLM
             </button>
             <button
               className="rounded-md border border-council-border px-2 py-1 text-[11px] text-council-muted opacity-60 cursor-not-allowed"

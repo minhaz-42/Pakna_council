@@ -1,0 +1,224 @@
+# Page snapshot
+
+```yaml
+- generic [ref=e4]:
+  - complementary [ref=e5]:
+    - generic [ref=e6]:
+      - generic [ref=e7]:
+        - generic [ref=e8]:
+          - button "Back to landing" [ref=e9] [cursor=pointer]:
+            - img [ref=e10]
+          - generic [ref=e13]: Pakna Council
+        - button "Collapse sidebar" [ref=e14] [cursor=pointer]: <
+      - generic [ref=e16]:
+        - generic [ref=e17]:
+          - generic [ref=e18]: Sessions
+          - button "+ Chat" [ref=e20] [cursor=pointer]
+        - generic [ref=e21]:
+          - generic [ref=e22]: Model
+          - generic [ref=e23]:
+            - combobox [ref=e24]:
+              - option "Qwen2.5 1.5B Instruct" [selected]
+              - option "Gemma 2 2B Instruct"
+              - option "Llama 3.2 1B Instruct"
+              - option "SmolLM2 1.7B Instruct"
+              - option "TinyLlama 1.1B Instruct"
+            - generic [ref=e25]:
+              - generic [ref=e26]: RAG
+              - button "Toggle RAG" [ref=e27] [cursor=pointer]
+          - button "RAG indexing +" [disabled] [ref=e29]:
+            - generic [ref=e30]: RAG indexing
+            - generic [ref=e31]: +
+        - textbox "Search sessions" [ref=e33]
+        - generic [ref=e34]:
+          - button "Council session Jan 08, 2026, 11:15 PM Star session COUNCIL" [ref=e35] [cursor=pointer]:
+            - generic [ref=e36]:
+              - generic [ref=e37]: Council session
+              - generic [ref=e38]: Jan 08, 2026, 11:15 PM
+            - generic [ref=e39]:
+              - button "Star session" [ref=e40]:
+                - img [ref=e41]
+              - generic [ref=e43]: COUNCIL
+          - button "Council session Jan 08, 2026, 09:33 PM Star session COUNCIL" [ref=e44] [cursor=pointer]:
+            - generic [ref=e45]:
+              - generic [ref=e46]: Council session
+              - generic [ref=e47]: Jan 08, 2026, 09:33 PM
+            - generic [ref=e48]:
+              - button "Star session" [ref=e49]:
+                - img [ref=e50]
+              - generic [ref=e52]: COUNCIL
+          - button "Council session Jan 02, 2026, 09:03 PM Star session COUNCIL" [ref=e53] [cursor=pointer]:
+            - generic [ref=e54]:
+              - generic [ref=e55]: Council session
+              - generic [ref=e56]: Jan 02, 2026, 09:03 PM
+            - generic [ref=e57]:
+              - button "Star session" [ref=e58]:
+                - img [ref=e59]
+              - generic [ref=e61]: COUNCIL
+          - button "Council session Jan 02, 2026, 08:54 PM Star session COUNCIL" [ref=e62] [cursor=pointer]:
+            - generic [ref=e63]:
+              - generic [ref=e64]: Council session
+              - generic [ref=e65]: Jan 02, 2026, 08:54 PM
+            - generic [ref=e66]:
+              - button "Star session" [ref=e67]:
+                - img [ref=e68]
+              - generic [ref=e70]: COUNCIL
+          - button "Math council session Jan 02, 2026, 08:44 PM Star session MATH" [ref=e71] [cursor=pointer]:
+            - generic [ref=e72]:
+              - generic [ref=e73]: Math council session
+              - generic [ref=e74]: Jan 02, 2026, 08:44 PM
+            - generic [ref=e75]:
+              - button "Star session" [ref=e76]:
+                - img [ref=e77]
+              - generic [ref=e79]: MATH
+          - button "Council session Jan 02, 2026, 08:20 PM Star session COUNCIL" [ref=e80] [cursor=pointer]:
+            - generic [ref=e81]:
+              - generic [ref=e82]: Council session
+              - generic [ref=e83]: Jan 02, 2026, 08:20 PM
+            - generic [ref=e84]:
+              - button "Star session" [ref=e85]:
+                - img [ref=e86]
+              - generic [ref=e88]: COUNCIL
+          - button "Council session Jan 02, 2026, 07:30 PM Star session COUNCIL" [ref=e89] [cursor=pointer]:
+            - generic [ref=e90]:
+              - generic [ref=e91]: Council session
+              - generic [ref=e92]: Jan 02, 2026, 07:30 PM
+            - generic [ref=e93]:
+              - button "Star session" [ref=e94]:
+                - img [ref=e95]
+              - generic [ref=e97]: COUNCIL
+          - button "Council session Jan 02, 2026, 07:20 PM Star session COUNCIL" [ref=e98] [cursor=pointer]:
+            - generic [ref=e99]:
+              - generic [ref=e100]: Council session
+              - generic [ref=e101]: Jan 02, 2026, 07:20 PM
+            - generic [ref=e102]:
+              - button "Star session" [ref=e103]:
+                - img [ref=e104]
+              - generic [ref=e106]: COUNCIL
+          - button "Show more (36 more)" [ref=e108] [cursor=pointer]
+  - main [ref=e109]:
+    - generic [ref=e111]:
+      - heading "Computer Vision Pipeline" [level=1] [ref=e112]
+      - paragraph [ref=e113]: Analyze videos with CNN-based object detection, motion detection, and generate enhanced videos.
+      - generic [ref=e114]:
+        - generic [ref=e115]:
+          - generic [ref=e116]:
+            - generic [ref=e117]:
+              - heading "Vision Analysis Pipeline" [level=2] [ref=e118]
+              - paragraph [ref=e119]: Analyze videos with object detection, motion detection, and enhanced output video.
+            - generic [ref=e120]: IDLE
+          - group "Video Source" [ref=e121]:
+            - generic [ref=e122]: Video Source
+            - generic [ref=e123]:
+              - generic [ref=e124] [cursor=pointer]:
+                - radio "Upload Video Analyze a local file" [checked] [ref=e125]
+                - generic [ref=e126]:
+                  - generic [ref=e127]: Upload Video
+                  - generic [ref=e128]: Analyze a local file
+              - generic [ref=e129] [cursor=pointer]:
+                - radio "Webcam Capture Server-side capture" [ref=e130]
+                - generic [ref=e131]:
+                  - generic [ref=e132]: Webcam Capture
+                  - generic [ref=e133]: Server-side capture
+              - generic [ref=e134] [cursor=pointer]:
+                - radio "Multi-camera (laptop) Tile multiple streams" [ref=e135]
+                - generic [ref=e136]:
+                  - generic [ref=e137]: Multi-camera (laptop)
+                  - generic [ref=e138]: Tile multiple streams
+          - generic [ref=e141] [cursor=pointer]:
+            - img [ref=e142]
+            - paragraph [ref=e144]: Click to select video file
+            - paragraph [ref=e145]: "Tip: keep it short (5–10s) for faster runs"
+          - generic [ref=e146]:
+            - generic [ref=e147]:
+              - generic [ref=e148]:
+                - heading "Capture Settings" [level=3] [ref=e149]
+                - generic [ref=e150]: Applies to upload/webcam/multicam
+              - generic [ref=e151]:
+                - generic [ref=e152]:
+                  - generic [ref=e153]: Target FPS
+                  - spinbutton "Target FPS" [ref=e154]: "15"
+                - generic [ref=e155]:
+                  - generic [ref=e156]: Max Duration (s)
+                  - spinbutton "Max Duration (s)" [ref=e157]: "10"
+            - generic [ref=e158]:
+              - heading "Processing" [level=3] [ref=e159]
+              - generic [ref=e160]:
+                - generic [ref=e161] [cursor=pointer]:
+                  - checkbox "Enable YOLO Detection Detect objects per frame" [checked] [ref=e162]
+                  - generic [ref=e163]:
+                    - generic [ref=e164]: Enable YOLO Detection
+                    - generic [ref=e165]: Detect objects per frame
+                - generic [ref=e166] [cursor=pointer]:
+                  - checkbox "Enable Council Mode Multi-model fusion (slower)" [ref=e167]
+                  - generic [ref=e168]:
+                    - generic [ref=e169]: Enable Council Mode
+                    - generic [ref=e170]: Multi-model fusion (slower)
+                - generic [ref=e171] [cursor=pointer]:
+                  - checkbox "Enable Face Emotion Detection DeepFace (slower, downloads weights)" [ref=e172]
+                  - generic [ref=e173]:
+                    - generic [ref=e174]: Enable Face Emotion Detection
+                    - generic [ref=e175]: DeepFace (slower, downloads weights)
+                - generic [ref=e176] [cursor=pointer]:
+                  - checkbox "Annotate Output Draw boxes and labels" [checked] [ref=e177]
+                  - generic [ref=e178]:
+                    - generic [ref=e179]: Annotate Output
+                    - generic [ref=e180]: Draw boxes and labels
+                - generic [ref=e181] [cursor=pointer]:
+                  - checkbox "Interpolate Frames Smoother output (slower)" [ref=e182]
+                  - generic [ref=e183]:
+                    - generic [ref=e184]: Interpolate Frames
+                    - generic [ref=e185]: Smoother output (slower)
+          - button "Start Analysis" [ref=e186] [cursor=pointer]
+        - paragraph [ref=e188]: Please select a valid video file
+      - generic [ref=e190]:
+        - heading "Vision Council" [level=2] [ref=e191]
+        - generic [ref=e192]:
+          - generic [ref=e193]:
+            - text: Upload Image
+            - button "Upload Image" [ref=e194]
+          - generic [ref=e195]:
+            - text: Prompt
+            - textbox "Prompt" [active] [ref=e196]:
+              - /placeholder: Enter prompt...
+              - text: What is in this image?
+        - generic [ref=e197]:
+          - generic [ref=e198]:
+            - heading "LLaVA 7B" [level=4] [ref=e199]
+            - generic [ref=e200]: "Status: idle"
+          - heading "Final Synthesis" [level=4] [ref=e203]
+        - generic [ref=e205]:
+          - button "Regenerate" [disabled] [ref=e206]
+          - button "VLM" [disabled] [ref=e207]
+        - generic [ref=e208]:
+          - strong [ref=e209]: "Disclaimer:"
+          - text: This system provides informational analysis only. No medical diagnosis.
+    - generic [ref=e211]:
+      - generic [ref=e213]:
+        - button "Vision" [ref=e214] [cursor=pointer]
+        - generic [ref=e216]:
+          - button "Chat" [ref=e217] [cursor=pointer]
+          - button "Image" [ref=e218] [cursor=pointer]
+          - button "Video" [ref=e219] [cursor=pointer]
+        - generic [ref=e221]:
+          - button "General" [ref=e222] [cursor=pointer]
+          - button "Math" [ref=e223] [cursor=pointer]
+        - button "Regenerate" [ref=e224] [cursor=pointer]
+        - button "VLM" [ref=e225] [cursor=pointer]
+        - button "Clear" [disabled] [ref=e226]
+      - generic [ref=e227]:
+        - generic [ref=e228]:
+          - button "Voice" [ref=e229] [cursor=pointer]:
+            - img [ref=e230]
+          - button "Web" [ref=e233] [cursor=pointer]:
+            - img [ref=e234]
+          - button "Camera" [ref=e237] [cursor=pointer]:
+            - img [ref=e238]
+          - button "Attach" [ref=e241] [cursor=pointer]:
+            - img [ref=e242]
+        - textbox "Ask the council…" [ref=e244]
+        - generic [ref=e245]:
+          - button "Export" [ref=e246] [cursor=pointer]:
+            - img [ref=e247]
+          - button "Send" [ref=e250] [cursor=pointer]
+```

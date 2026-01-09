@@ -6,6 +6,7 @@ import { LandingPage } from "./pages/LandingPage";
 import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { VisionAnalysisPage } from "./pages/VisionAnalysisPage";
+import VLMPage from "./pages/VLMPage";
 import React, { useEffect } from "react";
 import { useCouncilStore } from "./store/councilStore";
 
@@ -18,14 +19,18 @@ export default function App() {
   // This avoids adding a router while keeping URLs meaningful.
   useEffect(() => {
     const p = window.location.pathname;
-    if (p === "/app" && view !== "chat") setView("chat");
-    if ((p === "/" || p === "") && view !== "landing") setView("landing");
+    if (p === "/vlm") setView("vlm");
+    else if (p === "/vision") setView("vision");
+    else if (p === "/app" && view !== "chat") setView("chat");
+    else if ((p === "/" || p === "") && view !== "landing") setView("landing");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     if (view === "landing") history.replaceState(null, "", "/");
-    if (view === "chat" || view === "vision") history.replaceState(null, "", "/app");
+    else if (view === "chat") history.replaceState(null, "", "/app");
+    else if (view === "vision") history.replaceState(null, "", "/vision");
+    else if (view === "vlm") history.replaceState(null, "", "/vlm");
   }, [view]);
 
   return (
@@ -45,6 +50,8 @@ export default function App() {
               <VisionAnalysisPage />
               <BottomBar />
             </>
+          ) : view === "vlm" ? (
+            <VLMPage />
           ) : (
             <>
               <ChatPanel />

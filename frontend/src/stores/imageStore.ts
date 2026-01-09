@@ -1,10 +1,13 @@
 import { create } from "zustand";
 
+
 import { useCouncilStore } from "../store/councilStore";
 import type { ChatMessage } from "../types";
 import {
   openImageGenerationStream,
   startImageGeneration,
+  startVideoGeneration,
+  openVideoGenerationStream,
   type ImageGenerateStartRequest,
   type ImageStreamErrorEvent,
   type ImageStreamImageEvent,
@@ -333,12 +336,11 @@ export const useImageStore = create<ImageState>((set, get) => ({
     let pollId: number | null = null;
     try {
       // Start job on backend
-      const mod = await import("../services/ollama");
       console.log("[Video] Calling startVideoGeneration...");
-      const start = await mod.startVideoGeneration({ prompt, timeoutMs: 600_000 });
+      const start = await startVideoGeneration({ prompt, timeoutMs: 600_000 });
       console.log("[Video] Got job_id:", start.job_id);
       console.log("[Video] Opening EventSource stream...");
-      es = mod.openVideoGenerationStream(start.job_id);
+      es = openVideoGenerationStream(start.job_id);
       console.log("[Video] EventSource created:", es?.url);
 
       await new Promise<void>((resolve, reject) => {

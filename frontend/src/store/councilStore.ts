@@ -149,8 +149,8 @@ type CouncilState = {
   regenerateLastPrompt: () => void;
   markVerdict: (messageId: string, verdict: Verdict) => void;
   // Simple auth & routing for landing/login/register
-  view: "landing" | "login" | "register" | "chat" | "vision";
-  setView: (v: "landing" | "login" | "register" | "chat" | "vision") => void;
+  view: "landing" | "login" | "register" | "chat" | "vision" | "vlm";
+  setView: (v: "landing" | "login" | "register" | "chat" | "vision" | "vlm") => void;
   user: { id: string; username: string } | null;
   login: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   register: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
@@ -2272,7 +2272,7 @@ export const useCouncilStore = create<CouncilState & HydrationState>()(
           },
         };
       },
-      onRehydrateStorage: () => (state) => {
+      onRehydrateStorage: () => (state: any) => {
         try {
           state?.setHasHydrated(true);
         } catch {

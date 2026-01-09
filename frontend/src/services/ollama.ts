@@ -46,8 +46,7 @@ export type ImageStreamErrorEvent = {
 export async function startImageGeneration(
   req: ImageGenerateStartRequest
 ): Promise<ImageGenerateStartResponse> {
-  import("../store/councilStore").then((mod) => {});
-  // dynamic import above ensures no circular dependency at module init
+  // Removed dynamic import of councilStore; not needed and causes circular dependency issues
   const authToken = (globalThis as any).__PAKNA_STORE__?.getState?.()?.authToken;
   const headers: Record<string,string> = { "Content-Type": "application/json" };
   if (authToken) headers.Authorization = `Bearer ${authToken}`;

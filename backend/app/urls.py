@@ -76,6 +76,28 @@ urlpatterns += [
     path("api/vision/analyze/result/", _vision_wrapper("vision_analyze_result"), name="vision-analyze-result"),
 ]
 
+# Vision Council routes: optional module that may depend on heavy deps.
+def _vision_council_wrapper(view_name):
+    @csrf_exempt
+    def _view(request, *args, **kwargs):
+        try:
+            from .vision_council import views as vision_council_views
+        except Exception:
+            return JsonResponse(
+                {"error": "Vision Council dependencies not installed."}, status=503
+            )
+        view = getattr(vision_council_views, view_name)
+        return view(request, *args, **kwargs)
+
+    return _view
+
+# Register council routes
+urlpatterns += [
+    path("api/vision-council/upload/", _vision_council_wrapper("upload_image"), name="vision-council-upload"),
+    path("api/vision-council/stream/start/", _vision_council_wrapper("start_council_session"), name="vision-council-stream-start"),
+    path("api/vision-council/stream/", _vision_council_wrapper("stream_council"), name="vision-council-stream"),
+]
+
 # Catch-all for client-side SPA routes (serve index.html for paths like /app, /app/anything)
 urlpatterns += [
     re_path(r"^(?P<path>.*)$", views.spa_index, name="spa-catchall"),
