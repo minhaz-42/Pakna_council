@@ -8,7 +8,10 @@ from .serializers import VideoStartSerializer
 from .models import VideoJob
 from .tasks import video_pipeline, redis_client
 from .sse import format_sse
-from redis import Redis
+try:
+    from redis import Redis
+except Exception:
+    Redis = None
 
 
 class StartVideoView(APIView):

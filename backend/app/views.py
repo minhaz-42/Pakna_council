@@ -344,9 +344,10 @@ def db_session_messages(request, session_id):
     except Exception:
         return JsonResponse({"error": "session not found"}, status=404)
 
-    # Access control
+    # Access control: sessions owned by a user are only readable by that user (or superuser).
+    # Exception: allow anonymous reads when requesting councilType=general (public general messages).
     user = getattr(request, "user", None)
-    if s.user is not None and not (user and getattr(user, "is_authenticated", False) and (user == s.user or getattr(user, "is_superuser", False))):
+    if s.user is not None and council_type != "general" and not (user and getattr(user, "is_authenticated", False) and (user == s.user or getattr(user, "is_superuser", False))):
         return JsonResponse({"error": "forbidden"}, status=403)
 
     qs = ChatMessage.objects.filter(session=s).order_by("created_at")

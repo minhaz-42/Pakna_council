@@ -9,13 +9,9 @@ export function Sidebar() {
     createSession,
     toggleSessionStar,
     loadSessionsFromDb,
-    loadMessagesFromDb,
     models,
     selectedModelId,
     setSelectedModelId,
-    messages,
-    councilType,
-    setView,
     rag,
     toggleRag,
     setRagDirectoryPath,
@@ -57,28 +53,15 @@ export function Sidebar() {
   const [showAllSessions, setShowAllSessions] = useState(false);
   const sessionLimit = 8;
 
-  // Deduplicate sessions by id, keep the newest/first occurrence.
-  const deduped = (() => {
-    const seen = new Set<string>();
-    const out: typeof sessions = [];
-    const sorted = sessions
-      .slice()
-      .sort((a, b) => {
-        const as = Boolean(a.starred);
-        const bs = Boolean(b.starred);
-        if (as !== bs) return as ? -1 : 1;
-        return Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso);
-      });
-    for (const s of sorted) {
-      if (!s || !s.id) continue;
-      if (seen.has(s.id)) continue;
-      seen.add(s.id);
-      out.push(s);
-    }
-    return out;
-  })();
-
-  const filteredSessions = deduped.filter((s) => (s.title || "").toLowerCase().includes(sessionQuery.trim().toLowerCase()));
+  const filteredSessions = sessions
+    .slice()
+    .sort((a, b) => {
+      const as = Boolean(a.starred);
+      const bs = Boolean(b.starred);
+      if (as !== bs) return as ? -1 : 1;
+      return Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso);
+    })
+    .filter((s) => (s.title || "").toLowerCase().includes(sessionQuery.trim().toLowerCase()));
 
   const displaySessions = showAllSessions ? filteredSessions : filteredSessions.slice(0, sessionLimit);
 
@@ -298,12 +281,7 @@ export function Sidebar() {
                     return (
                       <button
                         key={s.id}
-                        onClick={() => {
-                          // Ensure we set the active session, fetch messages and switch to chat view
-                          setActiveSessionId(s.id);
-                          try { loadMessagesFromDb(s.id); } catch {}
-                          setView("chat");
-                        }}
+                        onClick={() => setActiveSessionId(s.id)}
                         aria-current={active ? "true" : undefined}
                         title={s.title}
                         className={
@@ -316,17 +294,6 @@ export function Sidebar() {
                         <div className="min-w-0">
                           <div className="text-sm font-medium truncate">{s.title}</div>
                           <div className="text-xs text-council-muted mt-0.5">{formatted}</div>
-                          {/* Last message preview (if loaded) */}
-                          {(() => {
-                            const last = messages
-                              .filter((m) => m.sessionId === s.id && (m.councilType ?? "general") === (councilType ?? "general"))
-                              .sort((a, b) => Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso))[0];
-                            if (last) {
-                              const snippet = (last.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
-                              return <div className="text-xs text-council-muted mt-1 truncate">{snippet}</div>;
-                            }
-                            return null;
-                          })()}
                         </div>
 
                         <div className="ml-3 shrink-0 flex flex-col items-end">

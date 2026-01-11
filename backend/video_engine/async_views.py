@@ -5,7 +5,10 @@ from django.http import HttpRequest, HttpResponse, HttpResponseBadRequest
 from django.views import View
 from django.conf import settings
 
-import redis.asyncio as aioredis
+try:
+    import redis.asyncio as aioredis
+except Exception:
+    aioredis = None
 
 
 async def sse_event_generator(job_id: str) -> AsyncIterator[bytes]:
